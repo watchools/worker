@@ -45,6 +45,9 @@ type Settings struct {
 	// RelayAllowLAN lets relay fetches reach the home network, for an IPTV
 	// provider that lives there.
 	RelayAllowLAN bool
+	// UploadRoot is the absolute directory app uploads are written into, the
+	// one path the service may write besides its own; empty is uploads off.
+	UploadRoot string
 }
 
 // Status is the installed service as its manager sees it.
@@ -412,6 +415,10 @@ func settle(
 
 		if !settings.RelayAllowLAN {
 			settings.RelayAllowLAN = installed.RelayAllowLAN
+		}
+
+		if settings.UploadRoot == "" {
+			settings.UploadRoot = installed.UploadRoot
 		}
 	}
 
@@ -1013,7 +1020,7 @@ func (s *systemd) planInstall(ctx context.Context, want Settings, log io.Writer)
 		return nil, err
 	}
 
-	if settings.Roots, err = s.roots(settings.Roots, !created, log); err != nil {
+	if settings, err = s.paths(settings, !created, log); err != nil {
 		return nil, err
 	}
 
@@ -1132,8 +1139,25 @@ func (s *systemd) writeSettings(plan *planner, settings Settings, envText string
 	plan.write(linuxEnvFile, renderEnv(settings, envText), 0o600, renderEnvShown(settings, envText))
 	plan.mkdir(linuxDropInDir, 0o755)
 
-	dropIn := renderDropIn(settings.Roots)
+	dropIn := renderDropIn(settings)
 	plan.write(linuxDropInFile, dropIn, 0o644, dropIn)
+}
+
+// paths resolves the roots and refuses a root or an upload root the env file
+// or the drop-in would mangle; the upload root is written as given.
+func (s *systemd) paths(settings Settings, warnMissing bool, log io.Writer) (Settings, error) {
+	roots, err := s.roots(settings.Roots, warnMissing, log)
+	if err != nil {
+		return Settings{}, err
+	}
+
+	if err := checkLinuxRoot(settings.UploadRoot); err != nil {
+		return Settings{}, fmt.Errorf("upload root: %w", err)
+	}
+
+	settings.Roots = roots
+
+	return settings, nil
 }
 
 func (s *systemd) roots(roots []string, warnMissing bool, log io.Writer) ([]string, error) {
@@ -1343,7 +1367,7 @@ func (s *systemd) WriteSettings(ctx context.Context, settings Settings) error {
 		return err
 	}
 
-	if settings.Roots, err = s.roots(settings.Roots, false, io.Discard); err != nil {
+	if settings, err = s.paths(settings, false, io.Discard); err != nil {
 		return err
 	}
 

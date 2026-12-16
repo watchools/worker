@@ -14,7 +14,7 @@ Base: `{api}/api/v1/worker`. Auth `worker` is the worker token (`Authorization: 
 | --- | --- | --- | --- | --- |
 | `POST /pair/start` | none | `{protocol, name, platform:{os, arch}, version, lan?:[url]}` | 200 `{device_code, user_code "XXXX-XXXX", expires_in 900, interval 5}` | 426 `{error:"protocol_too_old", required_protocol}` when protocol is below `watchools.worker.min_protocol` |
 | `POST /pair/token` | none | `{device_code}` | 200 `{worker_id, token, cloud_keys:[{kid, pub}], server_time, poll_after}` | 400 `{error, interval}` with error one of `authorization_pending`, `slow_down`, `expired_token`, `access_denied` |
-| `POST /poll` | worker | `{protocol, version, endpoints:[{transport:"lan"\|"remote", url}], capability?, listen_port?}` | 200 `{commands:[{id, type, payload}], cloud_keys, server_time, poll_after 10, tunnel?:{token, hostname}, remote_access?:bool, web_origins?:[string]}` | 426 as above; 401 when the token is unknown (worker unpaired) |
+| `POST /poll` | worker | `{protocol, version, endpoints:[{transport:"lan"\|"remote", url}], capability?, listen_port?, uploads?}` | 200 `{commands:[{id, type, payload}], cloud_keys, server_time, poll_after 10, tunnel?:{token, hostname}, remote_access?:bool, web_origins?:[string]}` | 426 as above; 401 when the token is unknown (worker unpaired) |
 | `PUT /tree` | worker | `{roots:[{path, dirs:[string]}]}` (at most 16 roots, 2000 dirs in total) | 204 | 404 or 405 from a cloud that predates it: the worker stops sending the tree for the rest of the process |
 | `POST /commands/{id}/ack` | worker | `{status: done \| failed \| unsupported, detail?}` | 204 | |
 | `POST /index` | worker | `{folder_id, scan_id, items:[{path_hash, rel_path, size, mtime, duration?, container?, video_codec?, audio_codecs?, width?, height?, bitrate?, video_profile?, bit_depth?, video_range?, frame_rate?, audio_streams?, subtitle_streams?}] (at most 500), done}` | 200 `{items:[{path_hash, id, revision}]}` | |
@@ -64,6 +64,9 @@ Notes:
   `hash_mbps` is one core's sha256 throughput in MB/s; `depth` is `short`.
 - `/poll` `listen_port` (int 1 to 65535, optional) is the port the worker's LAN server actually bound, which a
   tunnel's ingress points at.
+- `/poll` `uploads` (protocol 4, optional): `true` while the worker runs with an uploads root (`--upload-root`,
+  `WATCHOOLS_WORKER_UPLOAD_ROOT`), absent otherwise; the cloud stores it on the worker (`false` when absent) and the
+  app reads it as the worker's `uploads`.
 - `/poll` endpoint transports: `lan` is `http://<private IPv4>:<port>` (or the `--advertise` value); `remote` is
   `https://<host>` with no path, reported only while it is reachable: for a tunnel once cloudflared's `/ready`
   answers 200, for the owner's own reverse proxy (`WATCHOOLS_WORKER_REMOTE_URL` without a tunnel token) always.
@@ -119,10 +122,12 @@ Base: `{api}/api/v1/workers`. Auth `auth:sanctum` with `RequireAppAbility`, non-
 | `GET /{worker}/items?after=<id>&limit=<1..500, default 200>` | | 200 `{data:[item], next_after}` | |
 | `POST /{worker}/items/{item}/grants` | | 201 `{grant, expires_at, endpoints}` | 404 for a tombstoned item or another user's item |
 | `POST /{worker}/relay-grants` | `{source_id}` | 201 `{grant, expires_at, endpoints}` (`relay-grant.json`), a `kind: "relay"` grant | 404 for another user's, a deleted or an unknown source, or another user's worker; 409 `{code:"worker_outdated"}` below protocol 3; 422 on `source_id` for a source that is not xtream or m3u or has no panel URL |
+| `POST /{worker}/upload-grants` | `{name, size}`: `name` the file name to upload (1 to 255 characters), `size` its length in bytes (1 to 1099511627776) | 201 `{grant, endpoints}`, a `kind: "upload"` grant | 404 for another user's worker; 409 `{code:"worker_outdated"}` below protocol 4; 422 on `name` or `size` |
 
 Shapes:
 
-- worker: `{id, name, platform:{os, arch}, version, protocol, last_seen_at, endpoints, capability, folders:[{id, path, last_scan_at}]}`
+- worker: `{id, name, platform:{os, arch}, version, protocol, last_seen_at, endpoints, capability, uploads, folders:[{id, path, last_scan_at}]}`;
+  `uploads` is the worker's last poll `uploads` (`false` until one says `true`): offer an upload only then
 - item: `{id, folder_id, rel_path, title, size, duration, revision, container, video_codec, width, height}`;
   tombstoned rows are excluded; `title` is the basename without extension.
 - Grant items are resolved only through the user's own worker.
@@ -140,6 +145,8 @@ Shapes:
   default port elided, no userinfo or path, e.g. `http://panel.example.test:8080`. `relay-grant.json` carries a
   signed vector at `response.grant` with its public key at `pub`. A grant of the wrong kind for a route is refused
   403 `wrong_kind` before its jti is spent.
+- `kind: "upload"` (protocol 4): payload `{v:1, kid, wid, name, size, iat, exp (iat+60), jti}`, `name` the file name
+  the app asked for (the worker sanitises it) and `size` the upload's length in bytes, at least 1.
 - `sig`: Ed25519 detached signature over the ASCII bytes of the first segment (the b64url payload text).
 - `kid`: first 16 hex chars of `sha256(raw 32-byte public key)`.
 - `cloud_keys[].pub`: b64url of the raw 32-byte public key.
@@ -163,6 +170,9 @@ Default listen `:8737`. Every response carries `Cache-Control: no-store`.
 | `GET\|HEAD /v1/r/{token}/playlist`, `/guide` | | m3u session: its `playlist_url` (host bound to the grant) or `guide_url` (any public host) | 404 for an xtream session, or `/guide` without a `guide_url` |
 | `POST\|DELETE /v1/r/{token}/live`, `GET /v1/r/{token}/live/...` | `POST`: `{stream_id}` (xtream) or `{entry_url}` (m3u) | `POST` 200 `{hls_url}` once the first segment exists (45 s at most). The upstream is an MPEG-TS stream or an HLS playlist (media or master) of MPEG-TS segments, which the worker fetches itself; an xtream channel tries `<id>.ts`, then `<id>.m3u8`. `DELETE` 204 | 503 `provider_busy` (upstream 509, or the login at its connection limit), 503 `busy` (no transcode slot for an encode), 502 `upstream_status` with `upstream`, 422 `unsupported_format` (not MPEG-TS, an fMP4 `EXT-X-MAP`, an `EXT-X-KEY` other than `NONE`, an `EXT-X-BYTERANGE`), 409 `no_encoder`, 409 `replaced` (a newer `POST`, a `DELETE` or the session's end stopped the channel while it opened), 500 `ffmpeg_failed` (ffmpeg did not start, or ended before its first segment) |
 | `GET\|HEAD /v1/r/{token}/pass/{kind}/{id}.{ext}` (protocol 4) | `kind` `live` with `ext` `ts`, or `movie` or `series` with a video extension of the allowlist below; `id` ASCII digits | xtream session: `<base_url>/<kind>/<username>/<password>/<id>.<ext>` fetched by the worker with the session's `user_agent` and streamed through unencoded and unbuffered (for native mpv); the answer is 200 or 206 with the provider's `Content-Type`, `Content-Length`, `Content-Range` and `Accept-Ranges` only. `Range` is forwarded for `movie` and `series`, never for `live`; no other request header reaches the provider. The URL and the answer carry no login | 400 `invalid_stream`; 404 for an m3u session or another `kind`; 503 `provider_busy` (upstream 509, or the login at its connection limit); 502 `upstream_status` for any other non-2xx; 403 `blocked_redirect`; 504 `upstream_timeout`; a body that is cut or stalls aborts the answer |
+| `POST /v1/uploads` | `{grant}`, a `kind: "upload"` grant (protocol 4) | 201 `{upload_url, token}`: `upload_url` = `<session base>/v1/uploads/<id>`, the base chosen as for `session_url`; `token` the session's bearer credential. The session lives 24 h from its grant and survives a worker restart | 404 `uploads_off` when the worker runs without an uploads root (the grant is not checked); 401 as for `/v1/sessions` (a spent `jti` is `replayed`); 403 `wrong_kind` for any other kind; 400 `invalid_request`, 413 `request_too_large`; 507 `insufficient_storage` when the volume has less free space than `size` |
+| `HEAD /v1/uploads/{id}` | `Authorization: Bearer <token>` | 200, `Upload-Offset` the bytes received so far and `Upload-Length` the size | 404 for an unknown id, a wrong token, an expired or finished session, or uploads off |
+| `PATCH /v1/uploads/{id}` | `Authorization: Bearer <token>`, `Content-Type: application/offset+octet-stream`, `Upload-Offset` (canonical decimal) the bytes the app believes the worker has, `Content-Length` at most 33554432 (32 MiB); the body the next bytes | 204 with the new `Upload-Offset`. The chunk that reaches `size` finishes the upload: the file is renamed into the uploads root and the worker rescans the folders at that root | 409 `offset_mismatch` when `Upload-Offset` is not the bytes on disk, or another `PATCH` of the session is under way: `HEAD`, then resume from its offset; 416 `past_size` when offset plus length passes `size`; 411 `length_required`; 413 `chunk_too_large`; 415 `unsupported_media_type`; 400 `invalid_offset`; 400 `incomplete_body` with the new `Upload-Offset` when the body ended early; 404 as for `HEAD` (`uploads_off` when off) |
 | `GET\|HEAD /v1/s/{token}/stream` | | `http.ServeContent` through `os.OpenRoot(folder).Open(rel)`, explicit Content-Type from an extension map, strong ETag; every session, a stream grant's included | 404 unknown or expired token; `Cache-Control: no-store` also on 404 and 416 |
 | `GET\|HEAD /v1/s/{token}/subs/{n}` | | the session video's n-th sidecar through `os.OpenRoot(folder)`, as UTF-8 (a file that is not valid UTF-8 is decoded as UTF-16 by its byte order mark, else Windows-1254); `.srt .ass .ssa` as `text/plain; charset=utf-8`, `.vtt` as `text/vtt; charset=utf-8` | 404 for an unknown, expired or revoked token, an `n` the scan did not record, or a file that is no longer the regular file scanned |
 | `GET\|HEAD /v1/s/{token}/speed?bytes=<n>` | | n random bytes, `application/octet-stream`, `1 <= n <= 10485760` (10 MiB), on every session | 400 `invalid_request` for a missing, non-canonical or out-of-range `n`; 404 unknown, expired or revoked token |
@@ -236,6 +246,22 @@ Relay fetches (worker side):
   not another request comes.
 - Relay log lines name the relay session's internal id and the source id only: never the token, a URL, a path, a
   host or a credential.
+
+Uploads (worker side):
+
+- The uploads root is the owner's `--upload-root` (`WATCHOOLS_WORKER_UPLOAD_ROOT`), off by default. It must be an
+  existing directory that neither is, lies below nor holds a media root, so no media root is ever written. It is
+  added to the roots, so the app offers it in the folder tree; a finished upload reaches the library through a folder
+  the owner added at that root, which the worker rescans after each finished upload (on the next poll).
+- Bytes go to `<uploads root>/.partial/<id>.part`, created with `O_CREATE|O_EXCL` through `os.Root`; the dot
+  directory is never scanned. `.partial/sessions.json` holds each session's id, the sha256 of its token, its name,
+  size and expiry, written atomically. At start, expired sessions, sessions whose partial is gone and every other file
+  in `.partial` are removed.
+- The finished file is renamed to a name the worker chooses from the grant's `name`: invalid UTF-8, control
+  characters and `/ \ : * ? " < > |` become `_`, leading dots and trailing dots and spaces go, a Windows device name
+  (`CON`, `NUL`, `COM1`, `LPT1` ...) gets a `_` prefix, the name is cut to 255 bytes with its extension kept, and an
+  empty result is `upload`. A name already present (a link included, never followed) gets ` (1)`, ` (2)` ... before
+  the extension.
 
 The session token never appears in a log line. Before pairing, every route but `GET /` and `GET /v1/pairing`
 answers 503 `{error:"not_paired"}`.

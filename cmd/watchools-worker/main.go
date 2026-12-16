@@ -65,6 +65,9 @@ const (
 	// corsOriginsEnv lists web origins, comma separated, allowed beside the
 	// cloud's web_origins, for a walk of a local web build.
 	corsOriginsEnv = "WATCHOOLS_WORKER_CORS_ORIGINS"
+
+	// uploadRootEnv is the default of --upload-root; unset, uploads are off.
+	uploadRootEnv = "WATCHOOLS_WORKER_UPLOAD_ROOT"
 )
 
 const usage = `usage: watchools-worker <command> [flags]
@@ -112,6 +115,9 @@ run flags:
   --relay-allow-lan   let the IPTV relay reach its provider on the home network
                       (default $` + relayAllowLANEnv + `, else false); $` + corsOriginsEnv + `
                       adds web origins, comma separated, to the cloud's
+  --upload-root <dir> take uploads from the app into this directory, which must not
+                      be or hold a media root (default $` + uploadRootEnv + `, else
+                      off); it is offered in the app's folder tree beside the roots
   --admin <path>      admin socket for status, pair and unpair (default
                       $RUNTIME_DIRECTORY/admin.sock, else <state>/admin.sock;
                       \\.\pipe\watchools-worker on Windows)
@@ -197,6 +203,11 @@ func runServe(args []string, stderr io.Writer) int {
 		"",
 		"admin socket path (default $RUNTIME_DIRECTORY/admin.sock, else <state>/admin.sock)",
 	)
+	uploadRoot := flags.String(
+		"upload-root",
+		os.Getenv(uploadRootEnv),
+		"directory app uploads are written into; empty is off",
+	)
 
 	if code, done := parse(flags, args); done {
 		return code
@@ -217,6 +228,17 @@ func runServe(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "--root is required (or $%s)\n", rootsEnv)
 
 		return exitUsage
+	}
+
+	if *uploadRoot != "" {
+		if err := checkUploadRoot(*uploadRoot, roots); err != nil {
+			fmt.Fprintf(stderr, "--upload-root: %v\n", err)
+
+			return exitUsage
+		}
+
+		// The app adds the uploads root as a folder like any root.
+		roots = append(roots, *uploadRoot)
 	}
 
 	remoteHost, err := parseRemoteURL(*remoteURL)
@@ -253,6 +275,7 @@ func runServe(args []string, stderr io.Writer) int {
 			Admin:          *adminPath,
 			RelayAllowLAN:  *relayAllowLAN,
 			CORSOrigins:    listEnv(corsOriginsEnv),
+			UploadRoot:     *uploadRoot,
 			Prober:         scan.NewFFProbe(),
 			Logger:         logger,
 		}).Run(ctx)
@@ -362,6 +385,57 @@ func parseRemoteURL(raw string) (string, error) {
 	}
 
 	return parsed.Host, nil
+}
+
+// checkUploadRoot refuses an uploads root that is not an absolute directory,
+// or that is, lies below or holds a media root: the worker writes there, and
+// no media root may become writable. Both sides are compared as configured
+// and as resolved, so a link cannot hide an overlap.
+func checkUploadRoot(uploadRoot string, roots []string) error {
+	if !filepath.IsAbs(uploadRoot) {
+		return errors.New("must be an absolute path")
+	}
+
+	resolved, err := filepath.EvalSymlinks(uploadRoot)
+	if err != nil {
+		return fmt.Errorf("cannot be resolved: %w", err)
+	}
+
+	if info, err := os.Stat(resolved); err != nil || !info.IsDir() {
+		return errors.New("must be an existing directory")
+	}
+
+	uploadForms := []string{
+		filepath.Clean(uploadRoot),
+		resolved,
+	}
+
+	for _, root := range roots {
+		rootForms := []string{
+			filepath.Clean(root),
+		}
+
+		if target, err := filepath.EvalSymlinks(root); err == nil {
+			rootForms = append(rootForms, target)
+		}
+
+		for _, upload := range uploadForms {
+			for _, media := range rootForms {
+				if within(upload, media) || within(media, upload) {
+					return fmt.Errorf("overlaps the media root %s", root)
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+// within reports whether path is dir or lies below it. Both must be clean.
+func within(path, dir string) bool {
+	prefix := strings.TrimSuffix(dir, string(filepath.Separator)) + string(filepath.Separator)
+
+	return path == dir || strings.HasPrefix(path, prefix)
 }
 
 // rootsOrEnv is the --root list, or, when no flag names a root, the

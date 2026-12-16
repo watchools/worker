@@ -164,10 +164,25 @@ func TestParseEnvReadsTheInstallScriptFileWithDefaults(t *testing.T) {
 }
 
 func TestRenderDropInHasOneOptionalReadOnlyPathPerRoot(t *testing.T) {
-	got := renderDropIn(sampleSettings().Roots)
+	got := renderDropIn(sampleSettings())
 	want := "[Service]\n" +
 		`ReadOnlyPaths="-/srv/media/movies"` + "\n" +
 		`ReadOnlyPaths="-/mnt/tv shows"` + "\n"
+
+	if got != want {
+		t.Errorf("drop-in =\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestRenderDropInMakesOnlyTheUploadRootWritable(t *testing.T) {
+	settings := sampleSettings()
+	settings.UploadRoot = "/srv/uploads"
+
+	got := renderDropIn(settings)
+	want := "[Service]\n" +
+		`ReadOnlyPaths="-/srv/media/movies"` + "\n" +
+		`ReadOnlyPaths="-/mnt/tv shows"` + "\n" +
+		`ReadWritePaths="-/srv/uploads"` + "\n"
 
 	if got != want {
 		t.Errorf("drop-in =\n%s\nwant\n%s", got, want)
@@ -638,6 +653,70 @@ func TestABareRelayAllowLANFlagIsOnAndTakesNoValue(t *testing.T) {
 
 	if extra := extraRunArgs(args); !slices.Equal(extra, []string{"--advertise", "192.168.1.20:8737"}) {
 		t.Fatalf("extraRunArgs = %q, want the owner's --advertise kept whole", extra)
+	}
+}
+
+func TestUploadRootIsAnOwnedEnvKeyWrittenOnlyWhenSet(t *testing.T) {
+	settings := sampleSettings()
+	settings.UploadRoot = `/srv/up "loads"`
+
+	env := renderEnv(settings, "WATCHOOLS_WORKER_TUNNEL_TOKEN=invented-token\n")
+	if !slices.Contains(strings.Split(env, "\n"), `WATCHOOLS_WORKER_UPLOAD_ROOT="/srv/up \"loads\""`) {
+		t.Fatalf("env lacks the upload root line:\n%s", env)
+	}
+
+	got, err := parseEnv(env)
+	if err != nil {
+		t.Fatalf("parseEnv: %v", err)
+	}
+
+	if !reflect.DeepEqual(got, settings) {
+		t.Errorf("parseEnv = %+v, want %+v", got, settings)
+	}
+
+	settings.UploadRoot = ""
+
+	if off := renderEnv(settings, env); strings.Contains(off, "UPLOAD_ROOT") {
+		t.Fatalf("clearing the upload root kept its line:\n%s", off)
+	}
+}
+
+func TestUploadRootRidesTheRunFlagsOfTheAgentAndTheWindowsService(t *testing.T) {
+	settings := sampleSettings()
+	settings.UploadRoot = "/Users/anil/Uploads"
+
+	args := runArgs(settings, "/state")
+	if !slices.Contains(args, "--upload-root") {
+		t.Fatalf("runArgs = %q, want --upload-root", args)
+	}
+
+	got, err := parseRunArgs(args[1:])
+	if err != nil {
+		t.Fatalf("parseRunArgs: %v", err)
+	}
+
+	if !reflect.DeepEqual(got, settings) {
+		t.Errorf("parseRunArgs = %+v, want %+v", got, settings)
+	}
+
+	if extra := extraRunArgs(args); len(extra) != 0 {
+		t.Errorf("extraRunArgs = %q, want the installer's flag owned", extra)
+	}
+
+	settings.UploadRoot = ""
+
+	if off := runArgs(settings, "/state"); slices.Contains(off, "--upload-root") {
+		t.Fatalf("runArgs = %q, want no upload-root flag when unset", off)
+	}
+}
+
+func TestAnInstallKeepsTheInstalledUploadRoot(t *testing.T) {
+	installed := sampleSettings()
+	installed.UploadRoot = "/srv/uploads"
+
+	got, _, err := settle(&installed, Settings{}, "", io.Discard)
+	if err != nil || got.UploadRoot != "/srv/uploads" {
+		t.Fatalf("settle = %+v, %v; want the upload root kept", got, err)
 	}
 }
 

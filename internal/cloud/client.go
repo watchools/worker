@@ -203,6 +203,9 @@ type PollRequest struct {
 	// ListenPort is the port the LAN server actually bound, which a tunnel's
 	// ingress points at; omitted when zero.
 	ListenPort int `json:"listen_port,omitempty"`
+	// Uploads is whether the owner set an uploads root, so the app may offer
+	// an upload; omitted when false.
+	Uploads bool `json:"uploads,omitempty"`
 }
 
 // Tunnel is the Cloudflare Tunnel the cloud provisioned for the worker. The

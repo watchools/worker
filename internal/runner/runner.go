@@ -30,6 +30,8 @@ import (
 	"github.com/watchools/worker/internal/state"
 	"github.com/watchools/worker/internal/transcode"
 	"github.com/watchools/worker/internal/tunnel"
+	// Aliased: the package's tests already declare a type named upload.
+	uploadroot "github.com/watchools/worker/internal/upload"
 )
 
 // Command types of protocol 1.
@@ -84,8 +86,12 @@ type Config struct {
 	// CORSOrigins are the owner's WATCHOOLS_WORKER_CORS_ORIGINS, allowed
 	// beside the web_origins each poll brings.
 	CORSOrigins []string
-	Prober      scan.Prober
-	Logger      *log.Logger
+	// UploadRoot is the owner's --upload-root, the one directory the worker
+	// writes app uploads into; it must also be in Roots, so the app can add
+	// it as a folder. Empty turns uploads off.
+	UploadRoot string
+	Prober     scan.Prober
+	Logger     *log.Logger
 
 	// Wait sleeps d or until ctx ends, returning ctx's error then. Nil
 	// sleeps for real; tests record the cadence instead of living it.
@@ -143,6 +149,14 @@ type Runner struct {
 	// webOrigins is the web_origins of the last poll answer, read by the LAN
 	// server goroutines.
 	webOrigins atomic.Pointer[[]string]
+
+	// uploads is the uploads root's store, nil while uploads are off; it
+	// outlives pairings, as the files do. uploadRoot is the root resolved,
+	// the path a folder of it carries. uploadDue is set by a finished upload
+	// and taken by the poll loop, which rescans the uploads folders.
+	uploads    *uploadroot.Store
+	uploadRoot string
+	uploadDue  atomic.Bool
 
 	// treeHash is the hash of the tree this pairing last uploaded, written
 	// by the one tree goroutine; treeOff turns uploads off for the process
@@ -253,6 +267,10 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	if r.state.Dormant {
 		r.status.dormant()
+	}
+
+	if err := r.openUploads(); err != nil {
+		return err
 	}
 
 	// 2. Bind the LAN port before pairing, so a port in use fails the start
@@ -463,6 +481,35 @@ func (r *Runner) goDormant(ctx context.Context) error {
 	return nil
 }
 
+// openUploads opens the uploads root's store, resuming the sessions a
+// previous run left, when the owner set one.
+func (r *Runner) openUploads() error {
+	if r.config.UploadRoot == "" {
+		return nil
+	}
+
+	resolved, err := filepath.EvalSymlinks(r.config.UploadRoot)
+	if err != nil {
+		return fmt.Errorf("upload root: %w", err)
+	}
+
+	store, err := uploadroot.Open(uploadroot.StoreConfig{
+		Root: resolved,
+		Completed: func() {
+			r.uploadDue.Store(true)
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	r.uploads = store
+	r.uploadRoot = resolved
+	r.log.Printf("Taking uploads into %s", resolved)
+
+	return nil
+}
+
 func (r *Runner) load() error {
 	loaded, err := state.Load(r.config.StateDir)
 	if err != nil {
@@ -658,6 +705,7 @@ func (r *Runner) activate() {
 		Logger:      r.log,
 		WebOrigins:  r.currentWebOrigins,
 		CORSOrigins: r.config.CORSOrigins,
+		Uploads:     r.uploads,
 	})
 	r.lan.current.Store(r.server)
 	r.status.paired()
@@ -808,6 +856,7 @@ func (r *Runner) poll(ctx context.Context) error {
 			Endpoints:  r.endpoints(),
 			Capability: &r.capability,
 			ListenPort: r.port,
+			Uploads:    r.uploads != nil,
 		})
 		if err != nil {
 			if fatal(ctx, err) || errors.Is(err, cloud.ErrProtocol) {
@@ -842,6 +891,11 @@ func (r *Runner) poll(ctx context.Context) error {
 			treeDue = true
 		}
 
+		// A finished upload waits for a running rescan rather than racing it.
+		if rescanDone == nil && r.uploadDue.Swap(false) {
+			rescanDone = r.startUploadRescan(rescanCtx)
+		}
+
 		if r.config.RescanInterval > 0 && rescanDone == nil && !time.Now().Before(nextRescan) {
 			rescanDone = r.startRescan(rescanCtx)
 		}
@@ -872,6 +926,37 @@ func (r *Runner) startRescan(ctx context.Context) chan struct{} {
 
 		if err := r.scanAll(ctx, scanTimed); err != nil && ctx.Err() == nil {
 			r.log.Printf("Timed rescan: %v", err)
+		}
+	}()
+
+	return done
+}
+
+// startUploadRescan rescans the folders at the uploads root on its own
+// goroutine, as a scan command of each would, and returns the channel it
+// closes when done. A finished upload reaches the library only through such a
+// folder, which the owner adds in the app from the uploads root in the tree.
+func (r *Runner) startUploadRescan(ctx context.Context) chan struct{} {
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		r.scanMu.Lock()
+		defer r.scanMu.Unlock()
+
+		folders := slices.DeleteFunc(slices.Clone(r.state.Folders), func(folder state.Folder) bool {
+			return folder.Path != r.uploadRoot
+		})
+
+		if len(folders) == 0 {
+			r.log.Print("An upload finished; add the uploads folder in the app to see it in the library.")
+
+			return
+		}
+
+		if err := r.scanFolders(ctx, folders, scanCommanded); err != nil && ctx.Err() == nil {
+			r.log.Printf("Uploads rescan: %v", err)
 		}
 	}()
 

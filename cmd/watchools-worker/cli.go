@@ -258,6 +258,7 @@ func (c *cli) install(args []string) int {
 
 	cloud := flags.String("cloud", "", "cloud API base (default: the installed one, else production)")
 	name := flags.String("name", "", "name shown in the app (default: the installed one, else the host name)")
+	uploadRoot := flags.String("upload-root", "", "absolute folder app uploads go into, apart from every root (default: the installed one, else uploads off)")
 	dryRun := flags.Bool("dry-run", false, "print every step and change nothing")
 	yes := flags.Bool("yes", false, "do not ask before changing anything")
 
@@ -270,10 +271,17 @@ func (c *cli) install(args []string) int {
 		return c.fail(err)
 	}
 
+	if *uploadRoot != "" && !filepath.IsAbs(*uploadRoot) {
+		fmt.Fprintf(c.stderr, "--upload-root must be an absolute path: %q\n", *uploadRoot)
+
+		return exitUsage
+	}
+
 	want := service.Settings{
-		Cloud: *cloud,
-		Roots: roots,
-		Name:  *name,
+		Cloud:      *cloud,
+		Roots:      roots,
+		Name:       *name,
+		UploadRoot: *uploadRoot,
 	}
 
 	// 1. Show what will happen before asking, as the installer's summary did.

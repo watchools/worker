@@ -30,6 +30,7 @@ import (
 	"github.com/watchools/worker/internal/relay"
 	"github.com/watchools/worker/internal/scan"
 	"github.com/watchools/worker/internal/transcode"
+	"github.com/watchools/worker/internal/upload"
 	"github.com/watchools/worker/internal/version"
 )
 
@@ -96,6 +97,9 @@ type Config struct {
 	// CORSOrigins are the owner's WATCHOOLS_WORKER_CORS_ORIGINS, allowed
 	// beside WebOrigins.
 	CORSOrigins []string
+	// Uploads is the store of the owner's uploads root; nil (no
+	// --upload-root) answers every upload route 404 uploads_off.
+	Uploads *upload.Store
 }
 
 // Server is the LAN http.Handler:
@@ -117,6 +121,7 @@ type Config struct {
 //	                             -> the files of that rendition; HEAD on them is 405, since
 //	                                answering it would start ffmpeg
 //	POST /v1/relay/sessions, /v1/r/{token}/... -> the relay's routes (relay.Relay.Mount)
+//	POST /v1/uploads, HEAD|PATCH /v1/uploads/{id} -> the upload routes (upload.Mount)
 //
 // Every response, errors and 416 included, carries Cache-Control: no-store
 // and, for an allowed Origin, the CORS headers; OPTIONS is answered 204. The
@@ -179,6 +184,12 @@ func New(config Config) *Server {
 		Credentials: config.RelayCredentials,
 	})
 	s.relay.Mount(s.mux)
+
+	upload.Mount(s.mux, upload.Config{
+		Store:    config.Uploads,
+		Verifier: config.Verifier,
+		Base:     s.sessionBase,
+	})
 
 	s.mux.HandleFunc("GET /v1/ping", s.ping)
 	s.mux.HandleFunc("POST /v1/sessions", s.openSession)
