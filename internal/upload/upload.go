@@ -77,6 +77,7 @@ var (
 	errPastSize  = errors.New("upload: chunk runs past the upload size")
 	errNoSpace   = errors.New("upload: not enough free space")
 	errShortBody = errors.New("upload: chunk ended early")
+	errOverrun   = errors.New("upload: chunk of unknown length ran past what fits")
 	errNoName    = errors.New("upload: every suffixed name is taken")
 )
 
@@ -369,7 +370,9 @@ func (s *Store) offset(id, token string) (int64, int64, error) {
 // offset after them; the bytes are synced before it returns, so the offset
 // survives a crash. The chunk that brings the partial to its size finishes the
 // upload. A body that ends early still counts what arrived: the error wraps
-// errShortBody and the offset is the new one.
+// errShortBody and the offset is the new one. A length of -1 takes the body to
+// its end, up to MaxChunk and the size left; one with more than that keeps
+// what fits and answers errOverrun, without finishing the upload.
 func (s *Store) append(id, token string, offset, length int64, body io.Reader) (int64, error) {
 	// 1. One PATCH at a time per session; a second one is told to re-read the
 	// offset.
@@ -379,7 +382,10 @@ func (s *Store) append(id, token string, offset, length int64, body io.Reader) (
 	}
 	defer s.release(id)
 
-	if offset+length > found.Size {
+	unknown := length < 0
+	if unknown {
+		length = min(MaxChunk, max(found.Size-offset, 0))
+	} else if offset+length > found.Size {
 		return 0, errPastSize
 	}
 
@@ -389,7 +395,7 @@ func (s *Store) append(id, token string, offset, length int64, body io.Reader) (
 		return 0, err
 	}
 
-	written, err := writeAt(file, offset, length, body)
+	written, err := writeAt(file, offset, length, unknown, body)
 	if err != nil {
 		return written, err
 	}
@@ -458,8 +464,10 @@ func (s *Store) openPartial(id string) (*os.File, error) {
 }
 
 // writeAt appends length bytes of body to file, which must hold exactly
-// offset bytes, syncs and closes it, and returns the offset reached.
-func writeAt(file *os.File, offset, length int64, body io.Reader) (int64, error) {
+// offset bytes, syncs and closes it, and returns the offset reached. When
+// unknown, length is a cap: the body is read to its end, and one longer than
+// the cap answers errOverrun after the bytes that fit.
+func writeAt(file *os.File, offset, length int64, unknown bool, body io.Reader) (int64, error) {
 	info, err := file.Stat()
 	if err != nil {
 		_ = file.Close()
@@ -479,7 +487,17 @@ func writeAt(file *os.File, offset, length int64, body io.Reader) (int64, error)
 		return 0, fmt.Errorf("seek the partial: %w", err)
 	}
 
-	copied, copyErr := io.CopyN(file, body, length)
+	var (
+		copied  int64
+		copyErr error
+	)
+
+	if unknown {
+		copied, copyErr = io.Copy(file, io.LimitReader(body, length))
+	} else {
+		copied, copyErr = io.CopyN(file, body, length)
+	}
+
 	syncErr := file.Sync()
 	closeErr := file.Close()
 	written := offset + copied
@@ -491,9 +509,20 @@ func writeAt(file *os.File, offset, length int64, body io.Reader) (int64, error)
 		return written, fmt.Errorf("close the partial: %w", closeErr)
 	case copyErr != nil:
 		return written, fmt.Errorf("%w: %w", errShortBody, copyErr)
+	case unknown && copied == length && hasMore(body):
+		return written, errOverrun
 	}
 
 	return written, nil
+}
+
+// hasMore reports whether body holds another byte after what was read.
+func hasMore(body io.Reader) bool {
+	var probe [1]byte
+
+	_, err := io.ReadFull(body, probe[:])
+
+	return err == nil
 }
 
 // finish renames the complete partial of found into the root under the first
@@ -811,22 +840,26 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	switch {
-	case r.ContentLength < 0:
-		writeError(w, http.StatusLengthRequired, "length_required")
-
-		return
-	case r.ContentLength > MaxChunk:
+	// A length of -1 is a chunked body: cloudflared forwards a tunnel request
+	// that way, so the store takes it up to the cap instead.
+	if r.ContentLength > MaxChunk {
 		writeError(w, http.StatusRequestEntityTooLarge, "chunk_too_large")
 
 		return
 	}
 
-	// 2. Append; a body cut short still moves the offset by what arrived.
+	// 2. Append; a body cut short, or a chunked one that ran past what fits,
+	// still moves the offset by what was kept.
 	written, err := h.store.append(r.PathValue("id"), bearer(r), offset, r.ContentLength, r.Body)
-	if errors.Is(err, errShortBody) {
+	switch {
+	case errors.Is(err, errShortBody):
 		w.Header().Set(OffsetHeader, strconv.FormatInt(written, 10))
 		writeError(w, http.StatusBadRequest, "incomplete_body")
+
+		return
+	case errors.Is(err, errOverrun):
+		w.Header().Set(OffsetHeader, strconv.FormatInt(written, 10))
+		writeError(w, http.StatusRequestEntityTooLarge, "chunk_too_large")
 
 		return
 	}

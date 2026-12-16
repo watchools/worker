@@ -558,18 +558,55 @@ func TestAPatchRefusals(t *testing.T) {
 	}
 }
 
-func TestAChunkOfUnknownLengthOrOverTheCapIsRefused(t *testing.T) {
+// chunked sends chunk with no declared length, as cloudflared forwards a
+// request to the origin unless the tunnel disables chunked encoding.
+func (h *harness) chunked(upload created, offset int64, chunk string) *http.Response {
+	h.t.Helper()
+
+	request, _ := http.NewRequest(http.MethodPatch, h.rebase(upload), io.MultiReader(strings.NewReader(chunk)))
+	request.ContentLength = -1
+	request.Header.Set("Authorization", "Bearer "+upload.Token)
+	request.Header.Set("Content-Type", "application/offset+octet-stream")
+	request.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
+
+	return h.send(request)
+}
+
+func TestAChunkOverTheCapIsRefused(t *testing.T) {
 	h := newHarness(t)
 	upload := h.create("film.mkv", 2*MaxChunk)
 
-	chunked, _ := http.NewRequest(http.MethodPatch, upload.UploadURL, io.MultiReader(strings.NewReader("ab")))
-	chunked.ContentLength = -1
-	chunked.Header.Set("Authorization", "Bearer "+upload.Token)
-	chunked.Header.Set("Content-Type", "application/offset+octet-stream")
-	chunked.Header.Set("Upload-Offset", "0")
-	assertError(t, h.send(chunked), http.StatusLengthRequired, "length_required")
-
 	assertError(t, h.patch(upload, 0, make([]byte, MaxChunk+1)), http.StatusRequestEntityTooLarge, "chunk_too_large")
+}
+
+func TestAChunkOfUnknownLengthIsTakenUpToTheUploadSize(t *testing.T) {
+	h := newHarness(t)
+	upload := h.create("film.mkv", 10)
+
+	first := h.chunked(upload, 0, "abcd")
+	assertStatus(t, first, http.StatusNoContent)
+	assertOffset(t, first, 4)
+
+	last := h.chunked(upload, 4, "efghij")
+	assertStatus(t, last, http.StatusNoContent)
+	assertOffset(t, last, 10)
+
+	if got := h.completions(); got != 1 {
+		t.Fatalf("completions = %d, want 1", got)
+	}
+}
+
+func TestAChunkOfUnknownLengthPastTheUploadSizeKeepsWhatFits(t *testing.T) {
+	h := newHarness(t)
+	upload := h.create("film.mkv", 4)
+
+	overrun := h.chunked(upload, 0, "abcdef")
+	assertError(t, overrun, http.StatusRequestEntityTooLarge, "chunk_too_large")
+	assertOffset(t, overrun, 4)
+
+	if got := h.completions(); got != 0 {
+		t.Fatalf("completions = %d, want 0 for a chunk that ran past the size", got)
+	}
 }
 
 func TestAHeadWithoutTheTokenIs404(t *testing.T) {
