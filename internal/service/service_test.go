@@ -676,6 +676,36 @@ func TestLinuxWriteSettingsRewritesTheEnvAndDropInAndRestarts(t *testing.T) {
 	}
 }
 
+func TestLinuxWriteSettingsMakesTheUploadRootWritableAndReadsItBack(t *testing.T) {
+	runner := newFakeRunner()
+	runner.files[linuxEnvFile] = fakeFile{data: ""}
+	service := newSystemd(runner, linuxHost())
+
+	settings := sampleSettings()
+	settings.UploadRoot = "/srv/uploads"
+	if err := service.WriteSettings(context.Background(), settings); err != nil {
+		t.Fatalf("WriteSettings: %v", err)
+	}
+
+	if dropIn := runner.files[linuxDropInFile].data; !strings.Contains(dropIn, `ReadWritePaths="-/srv/uploads"`) {
+		t.Errorf("drop-in lacks the writable upload root:\n%s", dropIn)
+	}
+
+	got, err := service.ReadSettings(context.Background())
+	if err != nil {
+		t.Fatalf("ReadSettings: %v", err)
+	}
+
+	if !reflect.DeepEqual(got, settings) {
+		t.Errorf("ReadSettings = %+v, want %+v", got, settings)
+	}
+
+	settings.UploadRoot = "/srv/up\nloads"
+	if err := service.WriteSettings(context.Background(), settings); err == nil {
+		t.Errorf("WriteSettings took an upload root with a newline")
+	}
+}
+
 func TestLinuxWriteSettingsKeepsAPermissionErrorVisible(t *testing.T) {
 	runner := newFakeRunner()
 	runner.files[linuxEnvFile] = fakeFile{data: ""}

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -95,6 +96,54 @@ func (e *ProtocolError) Unwrap() error {
 	return ErrProtocol
 }
 
+// relayRefusalCodes are the {code} answers of /relay-credentials that name
+// why the cloud refused a relay grant.
+var relayRefusalCodes = []string{
+	"invalid_grant",
+	"wrong_worker",
+	"source_gone",
+	"grant_used",
+	"host_changed",
+	"worker_outdated",
+}
+
+// RelayRefusal is the cloud refusing a relay grant at /relay-credentials;
+// Code is one of relayRefusalCodes, the code the relay answers the app with.
+type RelayRefusal struct {
+	Code string
+}
+
+func (e *RelayRefusal) Error() string {
+	return "cloud: relay grant refused: " + e.Code
+}
+
+// RefusalCode is the cloud's code, read by the relay without importing this
+// package.
+func (e *RelayRefusal) RefusalCode() string {
+	return e.Code
+}
+
+// RelayCredential is the provider login the cloud hands a protocol 4 relay
+// session: base_url, username and password for an Xtream source, playlist_url
+// for an M3U one. It lives in memory only, and String and GoString print the
+// kind alone so a stray %v cannot leak it.
+type RelayCredential struct {
+	Kind        string `json:"kind"`
+	BaseURL     string `json:"base_url"`
+	Username    string `json:"username"`
+	Password    string `json:"password"`
+	PlaylistURL string `json:"playlist_url"`
+	UserAgent   string `json:"user_agent"`
+}
+
+func (c RelayCredential) String() string {
+	return "cloud.RelayCredential{" + c.Kind + "}"
+}
+
+func (c RelayCredential) GoString() string {
+	return c.String()
+}
+
 // AckStatus is the outcome a command ack reports.
 type AckStatus string
 
@@ -154,6 +203,9 @@ type PollRequest struct {
 	// ListenPort is the port the LAN server actually bound, which a tunnel's
 	// ingress points at; omitted when zero.
 	ListenPort int `json:"listen_port,omitempty"`
+	// Uploads is whether the owner set an uploads root, so the app may offer
+	// an upload; omitted when false.
+	Uploads bool `json:"uploads,omitempty"`
 }
 
 // Tunnel is the Cloudflare Tunnel the cloud provisioned for the worker. The
@@ -395,6 +447,26 @@ func (c *Client) UploadTree(ctx context.Context, roots []TreeRoot) error {
 	return err
 }
 
+// RelayCredentials trades a relay grant for its source's provider login and
+// the login's connection limit (0 when the answer names none). A refusal is a
+// *RelayRefusal; no error carries the grant or the login.
+func (c *Client) RelayCredentials(ctx context.Context, grant string) (RelayCredential, int, error) {
+	body := map[string]string{
+		"grant": grant,
+	}
+
+	var answer struct {
+		Credential     RelayCredential `json:"credential"`
+		MaxConnections int             `json:"max_connections"`
+	}
+
+	if err := c.call(ctx, "/worker/relay-credentials", true, body, &answer); err != nil {
+		return RelayCredential{}, 0, err
+	}
+
+	return answer.Credential, answer.MaxConnections, nil
+}
+
 // Unpair deletes this worker from the cloud. A cloud that already forgot the
 // token (401) has done what was asked, so that is success too.
 func (c *Client) Unpair(ctx context.Context) error {
@@ -498,6 +570,7 @@ func (c *Client) send(ctx context.Context, method, path string, authenticated bo
 func statusError(path string, response *http.Response) error {
 	var body struct {
 		Error            string `json:"error"`
+		Code             string `json:"code"`
 		Interval         int    `json:"interval"`
 		RequiredProtocol int    `json:"required_protocol"`
 	}
@@ -505,6 +578,12 @@ func statusError(path string, response *http.Response) error {
 	// A body that is not the expected JSON leaves the fields empty; the
 	// status alone then decides.
 	_ = json.NewDecoder(io.LimitReader(response.Body, maxErrorBody)).Decode(&body)
+
+	// A refused relay grant is a 401 too, and must not read as an unpaired
+	// worker.
+	if slices.Contains(relayRefusalCodes, body.Code) {
+		return &RelayRefusal{Code: body.Code}
+	}
 
 	switch response.StatusCode {
 	case http.StatusUnauthorized:

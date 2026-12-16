@@ -107,6 +107,17 @@ type Session struct {
 	// resolved the session just before it ended can refuse to open a channel
 	// nobody will stop.
 	ended atomic.Bool
+
+	// limits counts the stream connections of loginKey, which this session
+	// may hold at most maxConnections of (0 caps nothing: a protocol 3
+	// session names no limit).
+	limits         *loginLimits
+	loginKey       string
+	maxConnections int
+	// hold is the session's one stream upstream, nil when none runs;
+	// holdMu serializes the takeovers of it.
+	holdMu sync.Mutex
+	hold   atomic.Pointer[streamHold]
 }
 
 // Ended reports whether the session has ended. It turns true before
@@ -163,6 +174,37 @@ func (notImplemented) Serve(w http.ResponseWriter, _ *http.Request, _ *Session) 
 
 func (notImplemented) End(*Session) {}
 
+// CloudCredential is the cloud's answer for a relay grant posted alone
+// (protocol 4): the source's login, the user agent its provider expects, and
+// how many stream connections the login allows (0 is the default, 1).
+type CloudCredential struct {
+	Credential     Credential
+	UserAgent      string
+	MaxConnections int
+}
+
+// CredentialSource trades a relay grant for its CloudCredential at the cloud.
+// A refusal error carries the cloud's code through a RefusalCode() string
+// method; any other error is the cloud being unreachable.
+type CredentialSource func(ctx context.Context, grant string) (CloudCredential, error)
+
+// cloudRefusal is the cloud refusing a grant, as cloud.RelayRefusal is.
+type cloudRefusal interface {
+	error
+	RefusalCode() string
+}
+
+// refusalStatus is the status the app gets for each code a cloud refusal
+// carries.
+var refusalStatus = map[string]int{
+	"invalid_grant":   http.StatusUnauthorized,
+	"wrong_worker":    http.StatusForbidden,
+	"source_gone":     http.StatusNotFound,
+	"grant_used":      http.StatusConflict,
+	"host_changed":    http.StatusConflict,
+	"worker_outdated": http.StatusConflict,
+}
+
 // Config wires a Relay.
 type Config struct {
 	Verifier *grant.Verifier
@@ -176,6 +218,9 @@ type Config struct {
 	Base func(r *http.Request) string
 	// Live serves the live routes; nil answers them 501 not_implemented.
 	Live LiveHandler
+	// Credentials fetches the login of a session opened with a grant alone;
+	// nil refuses such a body 400 invalid_request, as protocol 3 did.
+	Credentials CredentialSource
 }
 
 // Relay is the worker's relay: it opens relay sessions and fetches for them.
@@ -186,13 +231,18 @@ type Relay struct {
 	// keeps no idle connection, since one session's LAN verdict must not ride
 	// into another's fetch; bound fetches the api and playlist routes, which
 	// never leave the grant's host.
-	client   *http.Client
-	bound    *http.Client
-	now      func() time.Time
-	log      *log.Logger
-	base     func(r *http.Request) string
-	live     LiveHandler
-	maxBytes int64
+	client *http.Client
+	bound  *http.Client
+	// policy builds each pass-through's own client, whose connections the
+	// stream tracks.
+	policy      Policy
+	now         func() time.Time
+	log         *log.Logger
+	base        func(r *http.Request) string
+	live        LiveHandler
+	credentials CredentialSource
+	limits      *loginLimits
+	maxBytes    int64
 	// headerTimeout bounds the wait for the upstream's response headers;
 	// idleTimeout bounds one wait for the next body bytes.
 	headerTimeout time.Duration
@@ -211,10 +261,13 @@ func New(config Config) *Relay {
 		verifier:      config.Verifier,
 		client:        config.Policy.SharedClient(),
 		bound:         config.Policy.BoundClient(),
+		policy:        config.Policy,
 		now:           config.Now,
 		log:           config.Logger,
 		base:          config.Base,
 		live:          config.Live,
+		credentials:   config.Credentials,
+		limits:        newLoginLimits(),
 		maxBytes:      MaxBytes,
 		headerTimeout: Timeout,
 		idleTimeout:   Timeout,
@@ -245,12 +298,14 @@ func New(config Config) *Relay {
 
 // Mount registers the relay routes on mux:
 //
-//	POST   /v1/relay/sessions {grant, credential, user_agent} -> 201 {relay_url}
+//	POST   /v1/relay/sessions {grant, credential, user_agent} -> 201 {relay_url, pass_url} (protocol 3)
+//	POST   /v1/relay/sessions {grant}   -> 201 {relay_url, pass_url}, the login from the cloud (protocol 4)
 //	DELETE /v1/r/{token}                -> 204
 //	GET    /v1/r/{token}/api?path=      -> player_api.php or xmltv.php of an Xtream session
 //	GET    /v1/r/{token}/playlist       -> an M3U session's playlist
 //	GET    /v1/r/{token}/guide          -> an M3U session's guide
 //	POST|DELETE /v1/r/{token}/live, GET /v1/r/{token}/live/{rest...} -> the LiveHandler
+//	GET    /v1/r/{token}/pass/{kind}/{stream} -> an Xtream stream's provider bytes, unencoded
 func (r *Relay) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/relay/sessions", r.openSession)
 	mux.HandleFunc("DELETE /v1/r/{token}", r.endSession)
@@ -260,6 +315,7 @@ func (r *Relay) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/r/{token}/live", r.withSession(r.live.Start))
 	mux.HandleFunc("DELETE /v1/r/{token}/live", r.withSession(r.live.Stop))
 	mux.HandleFunc("GET /v1/r/{token}/live/{rest...}", r.withSession(r.live.Serve))
+	mux.HandleFunc("GET /v1/r/{token}/pass/{kind}/{stream}", r.withSession(r.pass))
 }
 
 // CloseAll ends every relay session, dropping every credential.
@@ -297,21 +353,37 @@ type sessionRequest struct {
 	UserAgent  string      `json:"user_agent"`
 }
 
+// login is what a session fetches as: the checked credential, its user agent
+// and its connection limit (0 caps nothing).
+type login struct {
+	credential     Credential
+	userAgent      string
+	base           *url.URL
+	guide          *url.URL
+	maxConnections int
+}
+
 func (r *Relay) openSession(w http.ResponseWriter, req *http.Request) {
 	// 1. Read and check the body before the grant is verified, so a body the
 	// app got wrong does not spend the grant's jti.
-	body, status, code := readSessionRequest(w, req)
+	body, status, code := readSessionRequest(w, req, r.credentials != nil)
 	if code != "" {
 		writeError(w, status, code)
 
 		return
 	}
 
-	base, guide, ok := checkCredential(*body.Credential)
-	if !ok || !validUserAgent(body.UserAgent) {
-		writeError(w, http.StatusUnprocessableEntity, "invalid_credential")
+	var held login
 
-		return
+	if body.Credential != nil {
+		base, guide, ok := checkCredential(*body.Credential)
+		if !ok || !validUserAgent(body.UserAgent) {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_credential")
+
+			return
+		}
+
+		held = login{credential: *body.Credential, userAgent: body.UserAgent, base: base, guide: guide}
 	}
 
 	// 2. Check the grant without spending it; only a relay grant opens a relay
@@ -328,36 +400,51 @@ func (r *Relay) openSession(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// 3. The credential must be for the provider host the cloud signed; the
+	// 3. A grant alone (protocol 4) is traded at the cloud for its source's
+	// login, so the app never holds it.
+	if body.Credential == nil {
+		held, status, code = r.cloudLogin(req.Context(), body.Grant)
+		if code != "" {
+			r.log.Printf("Relay grant for source %s refused: %s.", claims.Src, code)
+			writeError(w, status, code)
+
+			return
+		}
+	}
+
+	// 4. The credential must be for the provider host the cloud signed; the
 	// guide alone may live elsewhere, under the dial policy. A grant turned
 	// away here is still unspent, so the app can retry it with the right host.
-	if claimed, ok := canonicalHost(claims.Host); !ok || claimed != hostOf(base) {
+	if claimed, ok := canonicalHost(claims.Host); !ok || claimed != hostOf(held.base) {
 		writeError(w, http.StatusForbidden, "wrong_host")
 
 		return
 	}
 
-	// 4. Spend the jti last: a grant opens one session, and a replay stops here.
+	// 5. Spend the jti last: a grant opens one session, and a replay stops here.
 	if err := r.verifier.Spend(claims); err != nil {
 		writeError(w, http.StatusUnauthorized, grant.ErrorCode(err))
 
 		return
 	}
 
-	// 5. Hold the credential in memory under a fresh token.
+	// 6. Hold the credential in memory under a fresh token.
 	now := r.now()
 	token := base64.RawURLEncoding.EncodeToString(randomBytes(tokenBytes))
 	session := &Session{
-		id:         hex.EncodeToString(randomBytes(idBytes)),
-		token:      token,
-		jti:        claims.JTI,
-		source:     claims.Src,
-		credential: *body.Credential,
-		base:       base,
-		guide:      guide,
-		userAgent:  body.UserAgent,
-		url:        r.base(req) + "/v1/r/" + token,
-		expires:    now.Add(SessionLifetime),
+		id:             hex.EncodeToString(randomBytes(idBytes)),
+		token:          token,
+		jti:            claims.JTI,
+		source:         claims.Src,
+		credential:     held.credential,
+		base:           held.base,
+		guide:          held.guide,
+		userAgent:      held.userAgent,
+		url:            r.base(req) + "/v1/r/" + token,
+		expires:        now.Add(SessionLifetime),
+		limits:         r.limits,
+		loginKey:       loginKey(held.credential, held.base),
+		maxConnections: held.maxConnections,
 	}
 
 	r.store(session, now)
@@ -365,11 +452,45 @@ func (r *Relay) openSession(w http.ResponseWriter, req *http.Request) {
 
 	writeJSON(w, http.StatusCreated, map[string]string{
 		"relay_url": session.url,
+		"pass_url":  session.url + "/pass",
 	})
 }
 
-// readSessionRequest returns the body, or the status and error code to answer.
-func readSessionRequest(w http.ResponseWriter, req *http.Request) (sessionRequest, int, string) {
+// cloudLogin fetches the login of raw, a checked relay grant, from the cloud;
+// on failure it returns the status and code to answer. A cloud refusal keeps
+// its code; an unreachable cloud or an answer the relay would refuse from the
+// app is 502 cloud_unavailable. A login that names no limit gets one
+// connection.
+func (r *Relay) cloudLogin(ctx context.Context, raw string) (login, int, string) {
+	answer, err := r.credentials(ctx, raw)
+	if err != nil {
+		if refusal, ok := errors.AsType[cloudRefusal](err); ok {
+			if status, known := refusalStatus[refusal.RefusalCode()]; known {
+				return login{}, status, refusal.RefusalCode()
+			}
+		}
+
+		return login{}, http.StatusBadGateway, "cloud_unavailable"
+	}
+
+	base, guide, ok := checkCredential(answer.Credential)
+	if !ok || !validUserAgent(answer.UserAgent) {
+		return login{}, http.StatusBadGateway, "cloud_unavailable"
+	}
+
+	return login{
+		credential:     answer.Credential,
+		userAgent:      answer.UserAgent,
+		base:           base,
+		guide:          guide,
+		maxConnections: max(answer.MaxConnections, 1),
+	}, 0, ""
+}
+
+// readSessionRequest returns the body, or the status and error code to
+// answer. grantAlone admits a body with no credential and no user agent, a
+// protocol 4 open.
+func readSessionRequest(w http.ResponseWriter, req *http.Request, grantAlone bool) (sessionRequest, int, string) {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxSessionBody))
 
 	var body sessionRequest
@@ -382,7 +503,8 @@ func readSessionRequest(w http.ResponseWriter, req *http.Request) (sessionReques
 		return sessionRequest{}, http.StatusBadRequest, "invalid_request"
 	}
 
-	if decoder.Decode(&struct{}{}) != io.EOF || body.Grant == "" || body.Credential == nil {
+	if decoder.Decode(&struct{}{}) != io.EOF || body.Grant == "" ||
+		(body.Credential == nil && (!grantAlone || body.UserAgent != "")) {
 		return sessionRequest{}, http.StatusBadRequest, "invalid_request"
 	}
 
@@ -532,13 +654,14 @@ func (r *Relay) find(token string) (*Session, bool) {
 	return session, ok
 }
 
-// ended disarms each session's expiry and tells the live handler, outside the
-// table lock, since stopping an upstream may wait.
+// ended disarms each session's expiry, tells the live handler and closes a
+// pass-through, outside the table lock, since stopping an upstream may wait.
 func (r *Relay) ended(sessions []*Session) {
 	for _, session := range sessions {
 		session.stopExpiry()
 		session.ended.Store(true)
 		r.live.End(session)
+		session.stopStream()
 		r.log.Printf("Relay session %s ended.", session.id)
 	}
 }

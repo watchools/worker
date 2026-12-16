@@ -224,8 +224,9 @@ func NewLive(config LiveConfig) *Live {
 // Start answers POST /v1/r/{token}/live: {"stream_id"} on an Xtream session,
 // {"entry_url"} on an M3U one, 200 {"hls_url"} once ffmpeg wrote the first
 // complete segment, within firstSegmentWait of the request; 503 busy when
-// the channel must be encoded and no slot is free, 404 when the session
-// ended meanwhile. The previous channel of the session is stopped, its
+// the channel must be encoded and no slot is free, 503 provider_busy when
+// the session's login has no free connection, 404 when the session ended
+// meanwhile. The previous channel of the session is stopped, its
 // upstream closed, before the new one is fetched.
 func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 	deadline := time.Now().Add(l.firstWait)
@@ -244,10 +245,11 @@ func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 		return
 	}
 
-	// 2. Take the session's channel slot; the old upstream is gone on return.
-	ch := l.replace(session)
-	if ch == nil {
-		writeError(w, http.StatusNotFound, "not_found")
+	// 2. Take the session's channel slot and its login's connection; the old
+	// upstream is gone on return.
+	ch, refused := l.replace(session)
+	if refused != nil {
+		writeJSON(w, refused.status, refused.body())
 
 		return
 	}
@@ -411,24 +413,35 @@ func validStreamID(id string) bool {
 }
 
 // xtreamLiveURL is {base}/live/{user}/{pass}/{id}{extension} on the session's
-// panel, the login escaped as path segments.
+// panel.
 func xtreamLiveURL(session *Session, id string, extension string) *url.URL {
+	return xtreamStreamURL(session, passLive, id+extension)
+}
+
+// xtreamStreamURL is {base}/{kind}/{user}/{pass}/{file} on the session's
+// panel, the login escaped as path segments. file must be a checked id and
+// extension, which need no escaping.
+func xtreamStreamURL(session *Session, kind string, file string) *url.URL {
 	credential := session.credential
 	target := *session.base
 	prefix := strings.TrimSuffix(target.Path, "/")
 	rawPrefix := strings.TrimSuffix(target.EscapedPath(), "/")
 
-	target.Path = prefix + "/live/" + credential.Username + "/" + credential.Password + "/" + id + extension
-	target.RawPath = rawPrefix + "/live/" + url.PathEscape(credential.Username) + "/" +
-		url.PathEscape(credential.Password) + "/" + id + extension
+	target.Path = prefix + "/" + kind + "/" + credential.Username + "/" + credential.Password + "/" + file
+	target.RawPath = rawPrefix + "/" + kind + "/" + url.PathEscape(credential.Username) + "/" +
+		url.PathEscape(credential.Password) + "/" + file
 
 	return &target
 }
 
 // replace makes a new channel the session's current one and stops the one it
-// replaces, closing its upstream, before returning. It is nil, and nothing
-// changed, once the session ended.
-func (l *Live) replace(session *Session) *channel {
+// replaces, closing its upstream, before returning. The new channel takes the
+// session's stream hold over, the login's connection with it, so a
+// one-connection login switches channels without a free connection for
+// another session to take in between. It answers 404 not_found, and nothing
+// changed, once the session ended, and 503 provider_busy when the login has no
+// free connection.
+func (l *Live) replace(session *Session) (*channel, *liveFailure) {
 	l.mu.Lock()
 
 	// The relay turns Ended true before it calls End, and End takes l.mu to
@@ -437,7 +450,7 @@ func (l *Live) replace(session *Session) *channel {
 	if session.Ended() {
 		l.mu.Unlock()
 
-		return nil
+		return nil, failed(http.StatusNotFound, "not_found")
 	}
 
 	state := l.sessions[session.ID()]
@@ -461,11 +474,28 @@ func (l *Live) replace(session *Session) *channel {
 
 	l.mu.Unlock()
 
+	// The hold stops what the session held before, the old channel or a
+	// pass-through, after taking its connection.
+	hold, err := session.takeStream(func() { ch.stop(errReplaced) })
+
 	if old != nil {
 		old.stop(errReplaced)
 	}
 
-	return ch
+	if err != nil {
+		ch.finish()
+		l.drop(session, ch)
+
+		if errors.Is(err, errLoginBusy) {
+			return nil, failed(http.StatusServiceUnavailable, "provider_busy")
+		}
+
+		return nil, failed(http.StatusNotFound, "not_found")
+	}
+
+	ch.hold = hold
+
+	return ch, nil
 }
 
 // drop forgets ch after its open failed, unless a newer channel replaced it.
@@ -1096,6 +1126,10 @@ func (l *Live) sweep() bool {
 // channel is one started live channel: its upstream, its ffmpeg run and the
 // directory that run writes.
 type channel struct {
+	// connSet records the upstream connections, so stopping the channel
+	// closes them at once rather than when the transport gets to it.
+	connSet
+
 	n      int
 	dir    string
 	client *http.Client
@@ -1108,18 +1142,19 @@ type channel struct {
 	// copy; the open sets it before the run goroutine starts, and finish
 	// calls it.
 	releaseSlot func()
+	// hold is the session's stream hold, its login's connection; replace
+	// sets it before the open, and finish releases it.
+	hold *streamHold
 
-	mu        sync.Mutex
-	conns     []net.Conn
-	closed    bool
+	stateMu   sync.Mutex
 	bandwidth int
 	// trimmed is the lowest segment not yet removed by trim.
 	trimmed int
 }
 
-// newChannel builds channel n of a session with a client of its own, whose
-// connections the channel tracks, so stopping it closes them at once rather
-// than when the transport gets to it.
+// newChannel builds channel n of a session with a client of its own that
+// stays on the host each fetch starts on (FR-14), so a provider's redirect
+// cannot send the login's stream elsewhere.
 func (l *Live) newChannel(sessionID string, n int) *channel {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	ch := &channel{
@@ -1131,8 +1166,20 @@ func (l *Live) newChannel(sessionID string, n int) *channel {
 		bandwidth: copyBandwidth,
 	}
 
-	policy := l.policy
+	ch.client = tracked(l.policy, &ch.connSet).BoundClient()
 
+	return ch
+}
+
+// connSet records the open connections of one upstream until they close.
+type connSet struct {
+	mu     sync.Mutex
+	conns  []net.Conn
+	closed bool
+}
+
+// tracked is policy with every connection it dials recorded in conns.
+func tracked(policy Policy, conns *connSet) Policy {
 	dial := policy.Dial
 	if dial == nil {
 		dial = (&net.Dialer{
@@ -1141,79 +1188,81 @@ func (l *Live) newChannel(sessionID string, n int) *channel {
 		}).DialContext
 	}
 
-	policy.Dial = ch.track(dial)
-	ch.client = policy.Client()
+	policy.Dial = conns.track(dial)
 
-	return ch
+	return policy
 }
 
-// track records every connection dial opens for the channel, until it
-// closes, and refuses one once the channel closed its connections. An HLS
-// channel dials again and again for as long as it runs, so a closed
-// connection leaves the record.
-func (c *channel) track(dial DialFunc) DialFunc {
+// track records every connection dial opens, until it closes, and refuses
+// one once closeConns ran. An HLS channel dials again and again for as long
+// as it runs, so a closed connection leaves the record.
+func (s *connSet) track(dial DialFunc) DialFunc {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		conn, err := dial(ctx, network, address)
 		if err != nil {
 			return nil, err
 		}
 
-		c.mu.Lock()
-		defer c.mu.Unlock()
+		s.mu.Lock()
+		defer s.mu.Unlock()
 
-		if c.closed {
+		if s.closed {
 			_ = conn.Close()
 
 			return nil, errFinished
 		}
 
-		tracked := &trackedConn{Conn: conn, channel: c}
-		c.conns = append(c.conns, tracked)
+		tracked := &trackedConn{Conn: conn, set: s}
+		s.conns = append(s.conns, tracked)
 
 		return tracked, nil
 	}
 }
 
-// closeConns closes every open connection of the channel; the connections
-// leave the record as they close, outside the lock they take.
-func (c *channel) closeConns() {
-	c.mu.Lock()
-	c.closed = true
-	conns := slices.Clone(c.conns)
-	c.mu.Unlock()
+// closeConns closes every open connection of the set; the connections leave
+// the record as they close, outside the lock they take.
+func (s *connSet) closeConns() {
+	s.mu.Lock()
+	s.closed = true
+	conns := slices.Clone(s.conns)
+	s.mu.Unlock()
 
 	for _, conn := range conns {
 		_ = conn.Close()
 	}
 }
 
-// trackedConn is a channel connection that leaves the channel's record when
-// it closes.
+// trackedConn is a connection that leaves its set's record when it closes.
 type trackedConn struct {
 	net.Conn
-	channel *channel
-	once    sync.Once
+	set  *connSet
+	once sync.Once
 }
 
 func (t *trackedConn) Close() error {
 	t.once.Do(func() {
-		t.channel.mu.Lock()
-		t.channel.conns = slices.DeleteFunc(t.channel.conns, func(conn net.Conn) bool { return conn == t })
-		t.channel.mu.Unlock()
+		t.set.mu.Lock()
+		t.set.conns = slices.DeleteFunc(t.set.conns, func(conn net.Conn) bool { return conn == t })
+		t.set.mu.Unlock()
 	})
 
 	return t.Conn.Close()
 }
 
 // finish closes the channel's connections, gives back its encode slot and
-// marks it ended; its owner, the open or the run goroutine, calls it once,
-// after ffmpeg exited or never started. A stop returns with the slot back.
+// its login's connection, and marks it ended; its owner, the open or the run
+// goroutine, calls it once, after ffmpeg exited or never started. A stop
+// returns with both given back.
 func (c *channel) finish() {
 	c.cancel(errFinished)
 	c.closeConns()
 
 	if c.releaseSlot != nil {
 		c.releaseSlot()
+	}
+
+	if c.hold != nil {
+		c.hold.release()
 	}
 
 	close(c.done)
@@ -1237,8 +1286,8 @@ func (c *channel) stop(cause error) {
 }
 
 func (c *channel) setRate(video transcode.VideoSpec) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
 
 	if video.Codec == transcode.VideoH264 {
 		c.bandwidth = (video.Kbps + transcode.LiveAudio.Kbps) * 1000
@@ -1246,8 +1295,8 @@ func (c *channel) setRate(video transcode.VideoSpec) {
 }
 
 func (c *channel) rate() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
 
 	return c.bandwidth
 }
@@ -1349,8 +1398,8 @@ func (c *channel) trim() {
 
 	keepFrom := entries[len(entries)-1].index - liveKeep
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
 
 	for ; c.trimmed < keepFrom; c.trimmed++ {
 		_ = os.Remove(c.segmentPath(c.trimmed))

@@ -1,6 +1,6 @@
 // Package grant verifies the short-lived grants the cloud signs so the app
-// can open one indexed file, or one relay session to an IPTV source, on this
-// worker.
+// can open one indexed file, one relay session to an IPTV source, or one
+// upload into the uploads root on this worker.
 package grant
 
 import (
@@ -74,7 +74,18 @@ const (
 	// KindRelay opens a relay session to the IPTV source Src, whose
 	// provider lives on Host; its claims carry no folder, item or Play.
 	KindRelay Kind = "relay"
+	// KindUpload opens one upload of Size bytes into the worker's uploads
+	// root under the requested Name; its claims carry no folder, item or Play.
+	KindUpload Kind = "upload"
 )
+
+// knownKinds are the kinds a grant may carry; any other is malformed.
+var knownKinds = []Kind{
+	KindFile,
+	KindStream,
+	KindRelay,
+	KindUpload,
+}
 
 // encoding is RFC 4648 base64url without padding; Strict rejects the
 // non-canonical encodings that would let one signature cover two strings.
@@ -103,6 +114,11 @@ type Claims struct {
 	// Host is the canonical provider host of a relay grant
 	// (scheme://host[:port], default port elided), empty otherwise.
 	Host string `json:"host,omitempty"`
+	// Name is the file name an upload grant asks for, as the app sent it;
+	// the worker sanitises it. Empty otherwise.
+	Name string `json:"name,omitempty"`
+	// Size is the byte length of an upload grant's file, 0 otherwise.
+	Size int64 `json:"size,omitempty"`
 	// Play is the decoded play claim: non-nil exactly when Kind is
 	// KindStream, nil for KindFile.
 	Play *Play `json:"play,omitempty"`
@@ -235,7 +251,7 @@ func (v *Verifier) checkClaims(claims Claims) error {
 	switch {
 	case claims.V != payloadVersion:
 		return fmt.Errorf("%w: version %d", ErrMalformed, claims.V)
-	case claims.Kind != KindFile && claims.Kind != KindStream && claims.Kind != KindRelay:
+	case !slices.Contains(knownKinds, claims.Kind):
 		return fmt.Errorf("%w: kind %q", ErrMalformed, claims.Kind)
 	case claims.JTI == "" || !hasTarget(claims) || claims.EXP < claims.IAT:
 		return fmt.Errorf("%w: missing or inconsistent claims", ErrMalformed)
@@ -256,13 +272,17 @@ func (v *Verifier) checkClaims(claims Claims) error {
 }
 
 // hasTarget reports whether claims name what their kind opens: a source and
-// its provider host for a relay grant, a folder and a path_hash otherwise.
+// its provider host for a relay grant, a name and a positive size for an
+// upload grant, a folder and a path_hash otherwise.
 func hasTarget(claims Claims) bool {
-	if claims.Kind == KindRelay {
+	switch claims.Kind {
+	case KindRelay:
 		return claims.Src != "" && claims.Host != ""
+	case KindUpload:
+		return claims.Name != "" && claims.Size > 0
+	default:
+		return claims.Folder != "" && claims.PathHash != ""
 	}
-
-	return claims.Folder != "" && claims.PathHash != ""
 }
 
 // checkPlay holds a play claim to its kind: a stream grant needs a valid

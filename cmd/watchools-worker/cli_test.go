@@ -819,20 +819,28 @@ func TestInstallPassesTheFlagsAsSettings(t *testing.T) {
 
 	code := h.run(
 		"install", "--root", "/media/a", "--root", "/media/b", "--name", "Den",
-		"--cloud", "http://127.0.0.1:8191/api/v1", "--yes",
+		"--cloud", "http://127.0.0.1:8191/api/v1", "--upload-root", "/srv/uploads", "--yes",
 	)
 
 	h.assertExit(t, code, exitOK)
 	h.assertCalls(t, "Plan", "Install")
 
 	want := service.Settings{
-		Cloud: "http://127.0.0.1:8191/api/v1",
-		Roots: []string{"/media/a", "/media/b"},
-		Name:  "Den",
+		Cloud:      "http://127.0.0.1:8191/api/v1",
+		Roots:      []string{"/media/a", "/media/b"},
+		Name:       "Den",
+		UploadRoot: "/srv/uploads",
 	}
 	if !reflect.DeepEqual(h.svc.installed, want) {
 		t.Fatalf("installed = %+v, want %+v", h.svc.installed, want)
 	}
+}
+
+func TestInstallRefusesARelativeUploadRoot(t *testing.T) {
+	h := newHarness()
+
+	h.assertExit(t, h.run("install", "--upload-root", "uploads", "--yes"), exitUsage)
+	h.assertCalls(t)
 }
 
 func TestInstallShowsThePlanThenAsks(t *testing.T) {
