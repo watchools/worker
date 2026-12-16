@@ -84,6 +84,9 @@ type Config struct {
 	RelayAllowLAN bool
 	// Live serves the relay's live channels; nil answers their routes 501.
 	Live relay.LiveHandler
+	// RelayCredentials trades a relay grant posted alone (protocol 4) for its
+	// source's login at the cloud; nil refuses such a session open.
+	RelayCredentials relay.CredentialSource
 	// Logger takes the relay's lines, which name session and source ids
 	// only; nil discards them.
 	Logger *log.Logger
@@ -167,12 +170,13 @@ func New(config Config) *Server {
 	}
 
 	s.relay = relay.New(relay.Config{
-		Verifier: config.Verifier,
-		Policy:   relay.Policy{AllowLAN: config.RelayAllowLAN},
-		Now:      now,
-		Logger:   config.Logger,
-		Base:     s.sessionBase,
-		Live:     config.Live,
+		Verifier:    config.Verifier,
+		Policy:      relay.Policy{AllowLAN: config.RelayAllowLAN},
+		Now:         now,
+		Logger:      config.Logger,
+		Base:        s.sessionBase,
+		Live:        config.Live,
+		Credentials: config.RelayCredentials,
 	})
 	s.relay.Mount(s.mux)
 

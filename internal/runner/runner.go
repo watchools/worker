@@ -637,9 +637,27 @@ func (r *Runner) activate() {
 		Transcodes:    transcodes,
 		RelayAllowLAN: r.config.RelayAllowLAN,
 		Live:          live,
-		Logger:        r.log,
-		WebOrigins:    r.currentWebOrigins,
-		CORSOrigins:   r.config.CORSOrigins,
+		RelayCredentials: func(ctx context.Context, raw string) (relay.CloudCredential, error) {
+			answer, maxConnections, err := r.client.RelayCredentials(ctx, raw)
+			if err != nil {
+				return relay.CloudCredential{}, err
+			}
+
+			return relay.CloudCredential{
+				Credential: relay.Credential{
+					Kind:        relay.SourceKind(answer.Kind),
+					BaseURL:     answer.BaseURL,
+					Username:    answer.Username,
+					Password:    answer.Password,
+					PlaylistURL: answer.PlaylistURL,
+				},
+				UserAgent:      answer.UserAgent,
+				MaxConnections: maxConnections,
+			}, nil
+		},
+		Logger:      r.log,
+		WebOrigins:  r.currentWebOrigins,
+		CORSOrigins: r.config.CORSOrigins,
 	})
 	r.lan.current.Store(r.server)
 	r.status.paired()

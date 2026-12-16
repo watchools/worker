@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/watchools/worker/internal/cloud"
 	"github.com/watchools/worker/internal/grant"
 	"github.com/watchools/worker/internal/state"
 )
@@ -26,14 +28,101 @@ import (
 const (
 	workerID = "9d2f6c1e-4b7a-4c55-9e0d-2a8b3f71c6d4"
 	sourceID = "3b8e1f40-7c2d-4a9e-b5f1-6d0c2e8a4f17"
-	panel    = "http://panel.example.test:8080"
+	// otherSourceID is a second source of the same login.
+	otherSourceID = "5d0a2c61-8e4f-4b1a-a7c3-2f9e6b1d0c48"
+	panel         = "http://panel.example.test:8080"
 
 	// The login is invented and distinct enough that a log line carrying it
 	// cannot pass unnoticed.
 	username = "relayuser-7f3a"
 	password = "relaypass-91c2"
 	agent    = "VLC/3.0.20 LibVLC/3.0.20"
+
+	// cloudToken is the worker token the relay-credentials call carries.
+	cloudToken = "wt-relay-0c9d7e2a"
 )
+
+// fakeCloud is the cloud's relay-credentials route: it records each call and
+// answers with status and body.
+type fakeCloud struct {
+	mu     sync.Mutex
+	calls  []cloudCall
+	status int
+	body   string
+}
+
+type cloudCall struct {
+	method string
+	path   string
+	auth   string
+	grant  string
+}
+
+func (f *fakeCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Grant string `json:"grant"`
+	}
+
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
+	f.mu.Lock()
+	f.calls = append(f.calls, cloudCall{
+		method: r.Method,
+		path:   r.URL.Path,
+		auth:   r.Header.Get("Authorization"),
+		grant:  body.Grant,
+	})
+	status, answer := f.status, f.body
+	f.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, answer)
+}
+
+func (f *fakeCloud) answer(status int, body string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.status, f.body = status, body
+}
+
+func (f *fakeCloud) received() []cloudCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return append([]cloudCall{}, f.calls...)
+}
+
+// cloudXtream is the cloud's 200 answer for the test login, limited to
+// maxConnections.
+func cloudXtream(base string, maxConnections int) string {
+	return fmt.Sprintf(`{"credential":{"kind":"xtream","base_url":%q,"username":%q,"password":%q,"user_agent":%q},`+
+		`"max_connections":%d}`, base, username, password, agent, maxConnections)
+}
+
+// cloudCredentials adapts the cloud client to the relay, as the server wires
+// it.
+func cloudCredentials(client *cloud.Client) CredentialSource {
+	return func(ctx context.Context, raw string) (CloudCredential, error) {
+		answer, maxConnections, err := client.RelayCredentials(ctx, raw)
+		if err != nil {
+			return CloudCredential{}, err
+		}
+
+		return CloudCredential{
+			Credential: Credential{
+				Kind:        SourceKind(answer.Kind),
+				BaseURL:     answer.BaseURL,
+				Username:    answer.Username,
+				Password:    answer.Password,
+				PlaylistURL: answer.PlaylistURL,
+			},
+			UserAgent:      answer.UserAgent,
+			MaxConnections: maxConnections,
+		}, nil
+	}
+}
 
 // upstreamRequest is what the fake provider saw.
 type upstreamRequest struct {
@@ -53,6 +142,10 @@ type harness struct {
 	net      *fakeNet
 	logs     *bytes.Buffer
 	live     *recordingLive
+	// cloud answers the relay-credentials call of cloudClient, which a
+	// protocol 4 test wires in with withCloud.
+	cloud       *fakeCloud
+	cloudClient *cloud.Client
 
 	mu       sync.Mutex
 	now      time.Time
@@ -102,6 +195,20 @@ func newHarnessWith(t *testing.T, live func(h *harness) LiveHandler) *harness {
 
 	keys := []state.CloudKey{
 		{Kid: h.kid, Pub: base64.RawURLEncoding.EncodeToString(pub)},
+	}
+
+	h.cloud = &fakeCloud{status: http.StatusOK, body: cloudXtream(panel, 1)}
+	cloudServer := httptest.NewServer(h.cloud)
+	t.Cleanup(cloudServer.Close)
+
+	h.cloudClient = &cloud.Client{
+		BaseURL: cloudServer.URL + "/api/v1",
+		HTTP: &http.Client{
+			Timeout: 5 * time.Second,
+		},
+		Token: func() string {
+			return cloudToken
+		},
 	}
 
 	config := Config{
@@ -258,6 +365,49 @@ func (h *harness) open(credential map[string]any) string {
 	}
 
 	return answer.RelayURL
+}
+
+// withCloud makes the relay speak protocol 4: a grant alone opens a session
+// with the login the fake cloud answers.
+func (h *harness) withCloud() *harness {
+	h.relay.credentials = cloudCredentials(h.cloudClient)
+
+	return h
+}
+
+// openGrant opens a protocol 4 session with claims alone and returns its
+// relay_url and pass_url.
+func (h *harness) openGrant(claims grant.Claims) (string, string) {
+	h.t.Helper()
+
+	resp := h.post(map[string]any{
+		"grant": h.sign(claims),
+	})
+	assertStatus(h.t, resp, http.StatusCreated)
+
+	var answer struct {
+		RelayURL string `json:"relay_url"`
+		PassURL  string `json:"pass_url"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		h.t.Fatalf("decode: %v", err)
+	}
+
+	return answer.RelayURL, answer.PassURL
+}
+
+// heldConnections is how many provider connections every login holds now.
+func (h *harness) heldConnections() int {
+	h.relay.limits.mu.Lock()
+	defer h.relay.limits.mu.Unlock()
+
+	held := 0
+	for _, n := range h.relay.limits.open {
+		held += n
+	}
+
+	return held
 }
 
 func (h *harness) do(method, target string) *http.Response {
@@ -1102,6 +1252,117 @@ func TestRevokeEndsTheSessionsOfAGrantOrAll(t *testing.T) {
 
 	if calls := h.live.recorded(); len(calls) != 2 {
 		t.Fatalf("live calls = %v, want an end per session", calls)
+	}
+}
+
+func TestAGrantAloneOpensASessionWithTheCloudsLogin(t *testing.T) {
+	h := newHarness(t).withCloud()
+	raw := h.sign(h.claims())
+
+	resp := h.post(map[string]any{"grant": raw})
+	assertStatus(t, resp, http.StatusCreated)
+
+	var answer struct {
+		RelayURL string `json:"relay_url"`
+		PassURL  string `json:"pass_url"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	if !strings.HasPrefix(answer.RelayURL, h.http.URL+"/v1/r/") || answer.PassURL != answer.RelayURL+"/pass" {
+		t.Fatalf("answer = %+v, want relay_url and pass_url = relay_url/pass", answer)
+	}
+
+	// 1. The worker posted the grant to the cloud under its own token.
+	calls := h.cloud.received()
+	if len(calls) != 1 || calls[0].method != http.MethodPost || calls[0].path != "/api/v1/worker/relay-credentials" ||
+		calls[0].auth != "Bearer "+cloudToken || calls[0].grant != raw {
+		t.Fatalf("cloud calls = %+v, want one POST relay-credentials with the grant and the worker token", calls)
+	}
+
+	// 2. The session fetches with the cloud's login and user agent.
+	assertStatus(t, h.do(http.MethodGet, api(answer.RelayURL, "player_api.php")), http.StatusOK)
+
+	seen := h.seen()
+	if len(seen) != 1 || seen[0].query.Get("username") != username || seen[0].query.Get("password") != password ||
+		seen[0].header.Get("User-Agent") != agent {
+		t.Fatalf("upstream saw %+v, want the cloud's login and user agent", seen)
+	}
+
+	// 3. A replay is refused by the worker's own jti check, even when the
+	// cloud answers it.
+	assertError(t, h.post(map[string]any{"grant": raw}), http.StatusUnauthorized, "replayed")
+
+	for _, secret := range []string{
+		username,
+		password,
+		raw,
+		"panel.example.test",
+	} {
+		if strings.Contains(h.logs.String(), secret) {
+			t.Fatalf("logs carry %q:\n%s", secret, h.logs.String())
+		}
+	}
+}
+
+func TestAGrantAloneNeedsTheCloudsAnswer(t *testing.T) {
+	cases := []struct {
+		status int
+		body   string
+		want   int
+		code   string
+	}{
+		{http.StatusUnauthorized, `{"code":"invalid_grant"}`, http.StatusUnauthorized, "invalid_grant"},
+		{http.StatusForbidden, `{"code":"wrong_worker"}`, http.StatusForbidden, "wrong_worker"},
+		{http.StatusNotFound, `{"code":"source_gone"}`, http.StatusNotFound, "source_gone"},
+		{http.StatusConflict, `{"code":"grant_used"}`, http.StatusConflict, "grant_used"},
+		{http.StatusConflict, `{"code":"host_changed"}`, http.StatusConflict, "host_changed"},
+		{http.StatusConflict, `{"code":"worker_outdated"}`, http.StatusConflict, "worker_outdated"},
+		{http.StatusUnauthorized, `{"message":"Unauthenticated."}`, http.StatusBadGateway, "cloud_unavailable"},
+		{http.StatusInternalServerError, `{}`, http.StatusBadGateway, "cloud_unavailable"},
+		{http.StatusOK, `{"credential":{"kind":"plex"},"max_connections":1}`, http.StatusBadGateway,
+			"cloud_unavailable"},
+		{http.StatusOK, `not json`, http.StatusBadGateway, "cloud_unavailable"},
+	}
+
+	for _, tc := range cases {
+		h := newHarness(t).withCloud()
+		h.cloud.answer(tc.status, tc.body)
+		raw := h.sign(h.claims())
+
+		assertError(t, h.post(map[string]any{"grant": raw}), tc.want, tc.code)
+
+		// The refused grant's jti stays unspent on the worker.
+		h.cloud.answer(http.StatusOK, cloudXtream(panel, 1))
+		assertStatus(t, h.post(map[string]any{"grant": raw}), http.StatusCreated)
+	}
+}
+
+func TestACloudLoginForAnotherHostIsWrongHost(t *testing.T) {
+	h := newHarness(t).withCloud()
+	h.cloud.answer(http.StatusOK, cloudXtream("http://other.example.test:8080", 1))
+
+	assertError(t, h.post(map[string]any{"grant": h.sign(h.claims())}), http.StatusForbidden, "wrong_host")
+}
+
+func TestABadGrantAloneNeverReachesTheCloud(t *testing.T) {
+	h := newHarness(t).withCloud()
+
+	claims := h.claims()
+	claims.Kind = grant.KindFile
+	claims.Src, claims.Host = "", ""
+	claims.Folder = "3c0d2b7e-5f6a-4e1d-8c9b-0a1b2c3d4e5f"
+	claims.PathHash = strings.Repeat("ab", 32)
+
+	assertError(t, h.post(map[string]any{"grant": h.sign(claims)}), http.StatusForbidden, "wrong_kind")
+	assertError(t, h.post(map[string]any{"grant": "not.a-grant"}), http.StatusUnauthorized, "malformed_grant")
+	assertError(t, h.post(map[string]any{"grant": h.sign(h.claims()), "user_agent": agent}), http.StatusBadRequest,
+		"invalid_request")
+
+	if calls := h.cloud.received(); len(calls) != 0 {
+		t.Fatalf("cloud calls = %+v, want none for a grant the worker refuses", calls)
 	}
 }
 
