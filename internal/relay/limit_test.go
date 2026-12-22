@@ -156,7 +156,7 @@ func TestAGuideOrAPIFetchDuringLiveIsNotRefused(t *testing.T) {
 
 	lh.switchTo(first, streamID)
 
-	lh.respond = nil
+	lh.setRespond(nil)
 
 	for _, relayURL := range []string{
 		first,
@@ -210,16 +210,16 @@ func TestALiveChannelGivesItsLoginSlotBackHoweverItEnds(t *testing.T) {
 	}
 
 	// 1. An upstream error, and a busy panel.
-	lh.respond = func(w http.ResponseWriter, _ *http.Request) {
+	lh.setRespond(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
-	}
+	})
 	assertError(t, lh.postLive(relayURL, map[string]string{"stream_id": streamID}), http.StatusBadGateway,
 		"upstream_status")
 	assertFree("after an upstream error")
 
-	lh.respond = func(w http.ResponseWriter, _ *http.Request) {
+	lh.setRespond(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(providerBusy)
-	}
+	})
 	assertError(t, lh.postLive(relayURL, map[string]string{"stream_id": streamID}), http.StatusServiceUnavailable,
 		"provider_busy")
 	assertFree("after a busy panel")
@@ -231,7 +231,7 @@ func TestALiveChannelGivesItsLoginSlotBackHoweverItEnds(t *testing.T) {
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 	}
-	lh.respond = stalled
+	lh.setRespond(stalled)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, relayURL+"/live",
@@ -256,7 +256,7 @@ func TestALiveChannelGivesItsLoginSlotBackHoweverItEnds(t *testing.T) {
 	assertFree("after the open timed out")
 
 	// 4. The channel idles.
-	lh.respond = serveChannel
+	lh.setRespond(serveChannel)
 	lh.switchTo(relayURL, streamID)
 	lh.advance(LiveIdleAfter)
 	lh.handle.sweep()
@@ -272,7 +272,7 @@ func TestALiveRedirectToAnotherHostIsRefused(t *testing.T) {
 	lh := newLiveHarness(t)
 	relayURL := lh.open(xtream())
 
-	lh.respond = func(w http.ResponseWriter, r *http.Request) {
+	lh.setRespond(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host == "panel.example.test:8080" {
 			http.Redirect(w, r, "http://epg.example.test/ch.ts", http.StatusFound)
 
@@ -280,7 +280,7 @@ func TestALiveRedirectToAnotherHostIsRefused(t *testing.T) {
 		}
 
 		serveChannel(w, r)
-	}
+	})
 
 	assertError(t, lh.postLive(relayURL, map[string]string{"stream_id": streamID}), http.StatusForbidden,
 		"blocked_redirect")
@@ -296,7 +296,7 @@ func TestALiveRedirectToAnotherHostIsRefused(t *testing.T) {
 	}
 
 	// A redirect on the panel's own host still plays.
-	lh.respond = func(w http.ResponseWriter, r *http.Request) {
+	lh.setRespond(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/moved/") {
 			http.Redirect(w, r, "/moved"+r.URL.Path, http.StatusFound)
 
@@ -304,7 +304,7 @@ func TestALiveRedirectToAnotherHostIsRefused(t *testing.T) {
 		}
 
 		serveChannel(w, r)
-	}
+	})
 
 	lh.switchTo(relayURL, streamID)
 }

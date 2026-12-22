@@ -247,6 +247,15 @@ func (h *harness) advance(d time.Duration) {
 	h.now = h.now.Add(d)
 }
 
+// setRespond changes what the upstream answers from its next request on. A connection
+// of an earlier request may still be served, so the write takes the lock its read takes.
+func (h *harness) setRespond(respond http.HandlerFunc) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.respond = respond
+}
+
 func (h *harness) serveUpstream(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	h.requests = append(h.requests, upstreamRequest{
@@ -884,7 +893,7 @@ func TestTheAPIAndPlaylistRoutesStayOnTheBoundHost(t *testing.T) {
 	xtreamURL := h.open(xtream())
 	m3uURL := h.open(m3u("http://epg.example.test/guide.xml"))
 
-	h.respond = func(w http.ResponseWriter, r *http.Request) {
+	h.setRespond(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Host == "panel.example.test:8080" && r.URL.Query().Get("hop") == "same":
 			http.Redirect(w, r, "/c"+r.URL.Path, http.StatusFound)
@@ -893,7 +902,7 @@ func TestTheAPIAndPlaylistRoutesStayOnTheBoundHost(t *testing.T) {
 		default:
 			_, _ = io.WriteString(w, "from "+r.Host+r.URL.Path)
 		}
-	}
+	})
 
 	assertError(t, h.do(http.MethodGet, api(xtreamURL, "player_api.php")), http.StatusForbidden, "blocked_redirect")
 	assertError(t, h.do(http.MethodGet, m3uURL+"/playlist"), http.StatusForbidden, "blocked_redirect")
@@ -912,7 +921,7 @@ func TestTheAPIAndPlaylistRoutesStayOnTheBoundHost(t *testing.T) {
 	}
 
 	// The guide may live anywhere public, so its redirects stay free.
-	h.respond = func(w http.ResponseWriter, r *http.Request) {
+	h.setRespond(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host == "epg.example.test" {
 			http.Redirect(w, r, "http://panel.example.test:8080/c/guide.xml", http.StatusFound)
 
@@ -920,7 +929,7 @@ func TestTheAPIAndPlaylistRoutesStayOnTheBoundHost(t *testing.T) {
 		}
 
 		_, _ = io.WriteString(w, "guide")
-	}
+	})
 
 	assertStatus(t, h.do(http.MethodGet, m3uURL+"/guide"), http.StatusOK)
 }
@@ -929,9 +938,9 @@ func TestAnUpstreamErrorIsNamedNotForwarded(t *testing.T) {
 	h := newHarness(t)
 	relayURL := h.open(xtream())
 
-	h.respond = func(w http.ResponseWriter, _ *http.Request) {
+	h.setRespond(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "panel says "+username, http.StatusForbidden)
-	}
+	})
 
 	resp := h.do(http.MethodGet, api(relayURL, "player_api.php"))
 	assertError(t, resp, http.StatusBadGateway, "upstream_status")
@@ -942,21 +951,21 @@ func TestAnUpstreamOverTheCapIsTooLarge(t *testing.T) {
 	h.relay.maxBytes = 1024
 	relayURL := h.open(xtream())
 
-	h.respond = func(w http.ResponseWriter, _ *http.Request) {
+	h.setRespond(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", "2048")
 		_, _ = w.Write(bytes.Repeat([]byte("x"), 2048))
-	}
+	})
 
 	assertError(t, h.do(http.MethodGet, api(relayURL, "player_api.php")), http.StatusBadGateway, "too_large")
 
 	// Without a length the cap cuts the stream: the client never gets a
 	// complete answer.
-	h.respond = func(w http.ResponseWriter, _ *http.Request) {
+	h.setRespond(func(w http.ResponseWriter, _ *http.Request) {
 		for range 4 {
 			_, _ = w.Write(bytes.Repeat([]byte("x"), 1024))
 			w.(http.Flusher).Flush()
 		}
-	}
+	})
 
 	resp := h.do(http.MethodGet, api(relayURL, "player_api.php"))
 	assertStatus(t, resp, http.StatusOK)
@@ -972,9 +981,9 @@ func TestAnUpstreamWithinTheCapStreamsThrough(t *testing.T) {
 	h.relay.maxBytes = 1024
 	relayURL := h.open(xtream())
 
-	h.respond = func(w http.ResponseWriter, _ *http.Request) {
+	h.setRespond(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(bytes.Repeat([]byte("y"), 1024))
-	}
+	})
 
 	resp := h.do(http.MethodGet, api(relayURL, "player_api.php"))
 	assertStatus(t, resp, http.StatusOK)
@@ -989,12 +998,12 @@ func TestAnUpstreamThatNeverSendsHeadersAnswersATimeout(t *testing.T) {
 	h.relay.headerTimeout = 50 * time.Millisecond
 	relayURL := h.open(xtream())
 
-	h.respond = func(w http.ResponseWriter, r *http.Request) {
+	h.setRespond(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 		case <-time.After(5 * time.Second):
 		}
-	}
+	})
 
 	assertError(t, h.do(http.MethodGet, api(relayURL, "player_api.php")), http.StatusGatewayTimeout,
 		"upstream_timeout")
@@ -1025,7 +1034,7 @@ func TestABodyThatKeepsMovingOutlastsTheIdleTimeout(t *testing.T) {
 
 	// Six chunks 100 ms apart run for over 500 ms, longer than the idle
 	// timeout, and never pause for it.
-	h.respond = streamInChunks(6, 100*time.Millisecond)
+	h.setRespond(streamInChunks(6, 100*time.Millisecond))
 
 	resp := h.do(http.MethodGet, api(relayURL, "player_api.php"))
 	assertStatus(t, resp, http.StatusOK)
@@ -1040,7 +1049,7 @@ func TestABodyThatStallsLongerThanTheIdleTimeoutIsCut(t *testing.T) {
 	h.relay.idleTimeout = 100 * time.Millisecond
 	relayURL := h.open(xtream())
 
-	h.respond = func(w http.ResponseWriter, r *http.Request) {
+	h.setRespond(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(bytes.Repeat([]byte("z"), 128))
 		w.(http.Flusher).Flush()
 
@@ -1048,7 +1057,7 @@ func TestABodyThatStallsLongerThanTheIdleTimeoutIsCut(t *testing.T) {
 		case <-r.Context().Done():
 		case <-time.After(5 * time.Second):
 		}
-	}
+	})
 
 	// The cut may land before the first byte reaches the client (no answer at
 	// all) or after it (a short body with an error); a clean answer is the
@@ -1069,7 +1078,7 @@ func TestAWholeBodyIsNotCappedByTheHeaderTimeout(t *testing.T) {
 	relayURL := h.open(xtream())
 
 	// Headers arrive at once; the body runs past the header timeout.
-	h.respond = streamInChunks(4, 80*time.Millisecond)
+	h.setRespond(streamInChunks(4, 80*time.Millisecond))
 
 	resp := h.do(http.MethodGet, api(relayURL, "player_api.php"))
 	assertStatus(t, resp, http.StatusOK)
