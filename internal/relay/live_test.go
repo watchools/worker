@@ -314,7 +314,7 @@ func newLiveHarness(t *testing.T, setups ...func(lh *liveHarness)) *liveHarness 
 
 		return lh.handle
 	})
-	lh.respond = serveChannel
+	lh.setRespond(serveChannel)
 
 	return lh
 }
@@ -717,7 +717,7 @@ func TestAChannelStillOpeningIsNeverIdleStopped(t *testing.T) {
 
 	// 1. The upstream holds the head back while the idle clock runs past 12 s.
 	gate := make(chan struct{})
-	lh.respond = func(w http.ResponseWriter, r *http.Request) {
+	lh.setRespond(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-gate:
 		case <-r.Context().Done():
@@ -725,7 +725,7 @@ func TestAChannelStillOpeningIsNeverIdleStopped(t *testing.T) {
 		}
 
 		serveChannel(w, r)
-	}
+	})
 
 	answer := make(chan *http.Response, 1)
 
@@ -853,9 +853,9 @@ func TestAnUpstreamErrorNamesTheStatusOnly(t *testing.T) {
 	lh := newLiveHarness(t)
 	relayURL := lh.open(xtream())
 
-	lh.respond = func(w http.ResponseWriter, _ *http.Request) {
+	lh.setRespond(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "max connections for "+username, 509)
-	}
+	})
 
 	busy := lh.postLive(relayURL, map[string]string{"stream_id": streamID})
 	assertStatus(t, busy, http.StatusServiceUnavailable)
@@ -869,9 +869,9 @@ func TestAnUpstreamErrorNamesTheStatusOnly(t *testing.T) {
 		t.Fatalf("upstream saw %+v, want the .ts alone", seen)
 	}
 
-	lh.respond = func(w http.ResponseWriter, _ *http.Request) {
+	lh.setRespond(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "no such stream for "+username, http.StatusNotFound)
-	}
+	})
 
 	missing := lh.postLive(relayURL, map[string]string{"stream_id": streamID})
 	assertStatus(t, missing, http.StatusBadGateway)
@@ -908,7 +908,7 @@ func TestAnAnswerThatIsNotMPEGTSIsUnsupported(t *testing.T) {
 		"a document typed as text":       answer("text/plain; charset=utf-8", "<html>not a playlist</html>"),
 		"a document typed as bytes":      answer("application/octet-stream", strings.Repeat("<html>", 1000)),
 	} {
-		lh.respond = respond
+		lh.setRespond(respond)
 
 		resp := lh.postLive(relayURL, map[string]string{"stream_id": streamID})
 		if resp.StatusCode != http.StatusUnprocessableEntity {
@@ -1034,9 +1034,9 @@ func TestAnM3UEntryThatIsAnHLSPlaylistStarts(t *testing.T) {
 	lh := newLiveHarness(t)
 	relayURL := lh.open(m3u(""))
 
-	lh.respond = serveHLS(playlistType, map[string]string{
+	lh.setRespond(serveHLS(playlistType, map[string]string{
 		"/ch/9.m3u8": mediaPlaylist(10, 0, 5, false),
-	}, nil)
+	}, nil))
 
 	run := lh.startEntry(relayURL, "http://epg.example.test/ch/9.m3u8?token=entry-5c")
 
@@ -1058,13 +1058,13 @@ func TestAnHLSMasterEntryStartsItsChosenVariant(t *testing.T) {
 	lh := newLiveHarness(t)
 	relayURL := lh.open(m3u(""))
 
-	lh.respond = serveHLS(playlistType, map[string]string{
+	lh.setRespond(serveHLS(playlistType, map[string]string{
 		"/ch/9.m3u8": "#EXTM3U\n" +
 			"#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nv/360.m3u8\n" +
 			"#EXT-X-STREAM-INF:BANDWIDTH=15000000,RESOLUTION=3840x2160\nv/2160.m3u8\n" +
 			"#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\nv/1080.m3u8\n",
 		"/ch/v/1080.m3u8": mediaPlaylist(10, 0, 2, false),
-	}, nil)
+	}, nil))
 
 	run := lh.startEntry(relayURL, "http://epg.example.test/ch/9.m3u8")
 
@@ -1082,9 +1082,9 @@ func TestAnXtreamChannelWithoutATSStreamStartsThroughItsPlaylist(t *testing.T) {
 	relayURL := lh.open(xtream())
 	channel := "/live/" + username + "/" + password + "/" + streamID
 
-	lh.respond = serveHLS(playlistType, map[string]string{
+	lh.setRespond(serveHLS(playlistType, map[string]string{
 		channel + ".m3u8": mediaPlaylist(10, 0, 2, false),
-	}, nil)
+	}, nil))
 
 	lh.switchTo(relayURL, streamID)
 
@@ -1107,9 +1107,9 @@ func TestAnHLSHeadIsReadFromTheFetchedSegmentsOnly(t *testing.T) {
 	})
 	relayURL := lh.open(m3u(""))
 
-	lh.respond = serveHLS(playlistType, map[string]string{
+	lh.setRespond(serveHLS(playlistType, map[string]string{
 		"/ch/9.m3u8": mediaPlaylist(10, 0, 5, false),
-	}, nil)
+	}, nil))
 
 	run := lh.startEntry(relayURL, "http://epg.example.test/ch/9.m3u8")
 	want := hlsLiveSegments(3, 5)
@@ -1175,9 +1175,9 @@ func TestAPlaylistIsKnownByItsTypeOrItsFirstLine(t *testing.T) {
 			lh := newLiveHarness(t)
 			relayURL := lh.open(m3u(""))
 
-			lh.respond = serveHLS(contentType, map[string]string{
+			lh.setRespond(serveHLS(contentType, map[string]string{
 				"/ch/9": "\xEF\xBB\xBF\r\n" + mediaPlaylist(10, 0, 2, false),
-			}, nil)
+			}, nil))
 
 			run := lh.startEntry(relayURL, "http://epg.example.test/ch/9")
 
@@ -1255,9 +1255,9 @@ func TestAnHLSChannelThatCannotStartAnswersWhy(t *testing.T) {
 			lh := newLiveHarness(t)
 			relayURL := lh.open(m3u(""))
 
-			lh.respond = serveHLS(playlistType, map[string]string{
+			lh.setRespond(serveHLS(playlistType, map[string]string{
 				"/ch/9.m3u8": tc.playlist,
-			}, tc.segment)
+			}, tc.segment))
 
 			resp := lh.postLive(relayURL, map[string]string{"entry_url": "http://epg.example.test/ch/9.m3u8"})
 			assertStatus(t, resp, tc.status)
@@ -1735,13 +1735,13 @@ func TestLiveThroughRealFFmpeg(t *testing.T) {
 			lh.handle.probe = probeHead
 			lh.handle.headBytes = defaultHeadBytes
 			lh.handle.wait = 30 * time.Second
-			lh.respond = func(w http.ResponseWriter, _ *http.Request) {
+			lh.setRespond(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "video/mp2t")
 				_, _ = w.Write(raw)
-			}
+			})
 
 			if tc.hls {
-				lh.respond = serveChannelAsHLS(raw)
+				lh.setRespond(serveChannelAsHLS(raw))
 			}
 
 			hlsURL := lh.switchTo(lh.open(xtream()), streamID)

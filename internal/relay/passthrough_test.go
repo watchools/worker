@@ -28,7 +28,7 @@ func passHarness(t *testing.T) (*harness, *connCounter) {
 	h := newHarness(t).withCloud()
 	conns := &connCounter{}
 	h.relay.policy.Dial = conns.wrap(h.relay.policy.Dial)
-	h.respond = servePanelStreams
+	h.setRespond(servePanelStreams)
 
 	return h, conns
 }
@@ -288,30 +288,30 @@ func TestPassThroughGivesTheLoginBackHoweverItEnds(t *testing.T) {
 	}
 
 	// 1. Refusals are named, never forwarded.
-	h.respond = func(w http.ResponseWriter, _ *http.Request) {
+	h.setRespond(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "panel says "+username, http.StatusForbidden)
-	}
+	})
 	assertError(t, h.do(http.MethodGet, target), http.StatusBadGateway, "upstream_status")
 	assertFree("after an upstream error")
 
-	h.respond = func(w http.ResponseWriter, _ *http.Request) {
+	h.setRespond(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(providerBusy)
-	}
+	})
 	assertError(t, h.do(http.MethodGet, target), http.StatusServiceUnavailable, "provider_busy")
 	assertFree("after a busy panel")
 
 	// 2. No headers in time.
-	h.respond = func(_ http.ResponseWriter, r *http.Request) {
+	h.setRespond(func(_ http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
-	}
+	})
 	assertError(t, h.do(http.MethodGet, target), http.StatusGatewayTimeout, "upstream_timeout")
 	assertFree("after the header timeout")
 
 	// 3. The upstream cuts its body short: the answer is aborted.
-	h.respond = func(w http.ResponseWriter, _ *http.Request) {
+	h.setRespond(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", "4096")
 		_, _ = w.Write(movie[:100])
-	}
+	})
 
 	if _, err := io.ReadAll(h.passGet(t.Context(), target, nil).Body); err == nil {
 		t.Fatal("a cut upstream body ended cleanly, want an aborted answer")
@@ -320,11 +320,11 @@ func TestPassThroughGivesTheLoginBackHoweverItEnds(t *testing.T) {
 	assertFree("after an aborted answer")
 
 	// 4. The body stalls.
-	h.respond = func(w http.ResponseWriter, r *http.Request) {
+	h.setRespond(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(movie[:100])
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
-	}
+	})
 
 	resp, err := http.Get(target)
 	if err == nil {
@@ -338,7 +338,7 @@ func TestPassThroughGivesTheLoginBackHoweverItEnds(t *testing.T) {
 	assertFree("after the idle timeout")
 
 	// 5. The session ends under a running stream.
-	h.respond = servePanelStreams
+	h.setRespond(servePanelStreams)
 	stream := h.passGet(t.Context(), passURL+"/live/"+streamID+".ts", nil)
 	assertStatus(t, stream, http.StatusOK)
 
@@ -356,7 +356,7 @@ func TestPassThroughRefusesARedirectOffTheHost(t *testing.T) {
 	h, _ := passHarness(t)
 	_, passURL := h.openGrant(h.claims())
 
-	h.respond = func(w http.ResponseWriter, r *http.Request) {
+	h.setRespond(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host == "panel.example.test:8080" {
 			http.Redirect(w, r, "http://epg.example.test/film.mkv", http.StatusFound)
 
@@ -364,7 +364,7 @@ func TestPassThroughRefusesARedirectOffTheHost(t *testing.T) {
 		}
 
 		servePanelStreams(w, r)
-	}
+	})
 
 	assertError(t, h.do(http.MethodGet, passURL+"/movie/77.mkv"), http.StatusForbidden, "blocked_redirect")
 
