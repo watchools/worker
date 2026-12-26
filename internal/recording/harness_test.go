@@ -24,6 +24,7 @@ import (
 	"github.com/watchools/worker/internal/cloud"
 	"github.com/watchools/worker/internal/grant"
 	"github.com/watchools/worker/internal/relay"
+	"github.com/watchools/worker/internal/scan"
 	"github.com/watchools/worker/internal/state"
 	"github.com/watchools/worker/internal/transcode"
 )
@@ -69,6 +70,8 @@ type provider struct {
 	open    int
 	maxOpen int
 	next    uint32
+	// first is how many packets a stream opens with.
+	first int
 	// cut ends the streams open now.
 	cut chan struct{}
 }
@@ -76,7 +79,7 @@ type provider struct {
 func newProvider(t *testing.T) *provider {
 	t.Helper()
 
-	p := &provider{cut: make(chan struct{})}
+	p := &provider{cut: make(chan struct{}), first: 400}
 	server := httptest.NewServer(p)
 	t.Cleanup(server.Close)
 	p.url = server.URL
@@ -125,7 +128,11 @@ func (p *provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "video/mp2t")
 
 	// The first write is large enough for the worker's head check.
-	for burst := 400; ; burst = 2 {
+	p.mu.Lock()
+	first := p.first
+	p.mu.Unlock()
+
+	for burst := first; ; burst = 2 {
 		var chunk []byte
 
 		p.mu.Lock()
@@ -275,6 +282,11 @@ type harness struct {
 	reports      []cloud.RecordingReport
 	indexed      int
 	playing      bool
+	// audio is the codec the channel's probe finds.
+	audio string
+	// misses is how many lookups answer no recording, as one asked for just
+	// before it was published.
+	misses int
 
 	recorder *Recorder
 	stop     func()
@@ -301,6 +313,7 @@ func newHarness(t *testing.T) *harness {
 		logs:     &syncBuffer{},
 		key:      private,
 		free:     1 << 50,
+		audio:    "aac",
 	}
 
 	keys := []state.CloudKey{{Kid: "k1", Pub: base64.RawURLEncoding.EncodeToString(public)}}
@@ -314,6 +327,18 @@ func newHarness(t *testing.T) *harness {
 			CacheRoot:  t.TempDir(),
 			Logger:     log.New(h.logs, "", 0),
 			Recordings: h,
+			Start:      fakeSegmenter,
+			Probe: func(context.Context, []byte) (scan.Facts, error) {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+
+				return scan.Facts{VideoCodec: "h264", AudioCodecs: []string{h.audio}}, nil
+			},
+			Convert: func(_ context.Context, args []string, segment io.Reader) ([]byte, error) {
+				raw, err := io.ReadAll(segment)
+
+				return append([]byte(strings.Join(args, " ")+"\n"), raw...), err
+			},
 		}),
 		Credentials: func(context.Context, string) (relay.CloudCredential, error) {
 			return relay.CloudCredential{
@@ -393,9 +418,14 @@ func (h *harness) open() {
 func (h *harness) Recording(key string) (relay.Recording, bool) {
 	h.mu.Lock()
 	recorder := h.recorder
+
+	missed := h.misses > 0
+	if missed {
+		h.misses--
+	}
 	h.mu.Unlock()
 
-	if recorder == nil {
+	if recorder == nil || missed {
 		return nil, false
 	}
 

@@ -58,8 +58,8 @@ func (r *Relay) pass(w http.ResponseWriter, req *http.Request, session *Session)
 	}
 
 	// A live channel that is being recorded comes from the recording.
-	if kind == passLive && r.recordings != nil {
-		if recording, ok := r.recordings.Recording(target.String()); ok {
+	if kind == passLive {
+		if recording, ok := recordingOf(r.recordings, target.String()); ok {
 			r.passRecorded(w, req, session, recording)
 
 			return
@@ -78,6 +78,21 @@ func (r *Relay) pass(w http.ResponseWriter, req *http.Request, session *Session)
 		cancel(errReplaced)
 		conns.closeConns()
 	})
+
+	// A recording published while the connection was taken may have found no
+	// stream of this session to stop, or may hold the connection itself, so
+	// it is looked for again.
+	if kind == passLive {
+		if recording, ok := recordingOf(r.recordings, target.String()); ok {
+			if err == nil {
+				hold.release()
+			}
+
+			r.passRecorded(w, req, session, recording)
+
+			return
+		}
+	}
 
 	switch {
 	case errors.Is(err, errLoginBusy):

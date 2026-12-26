@@ -1,6 +1,7 @@
 package transcode
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1561,5 +1562,52 @@ func TestRealKeyframeReaderReadsTheFD(t *testing.T) {
 
 	if !slices.Equal(got, []float64{0, 10, 20}) {
 		t.Fatalf("keyframes = %v, want 0, 10, 20", got)
+	}
+}
+
+func TestRealFFmpegConvertsARecordedSegmentAndKeepsItsTimestamps(t *testing.T) {
+	ffmpeg, ffprobe := realTools(t)
+
+	// 1. A segment as a recording holds it: h264 with MP2 sound, 100 s into
+	// its stream.
+	segment, err := exec.CommandContext(t.Context(), ffmpeg, "-v", "error",
+		"-f", "lavfi", "-i", "testsrc=size=160x90:rate=25", "-f", "lavfi", "-i", "sine=sample_rate=48000",
+		"-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "mp2",
+		"-output_ts_offset", "100", "-f", "mpegts", "pipe:1").Output()
+	if err != nil {
+		t.Fatalf("generate the segment: %v", err)
+	}
+
+	args, err := SegmentArgs(
+		VideoSpec{Codec: VideoCopy},
+		scan.Facts{VideoCodec: "h264", AudioCodecs: []string{"mp2"}},
+		capability.Encoder{},
+	)
+	if err != nil {
+		t.Fatalf("SegmentArgs: %v", err)
+	}
+
+	convert := exec.CommandContext(t.Context(), ffmpeg, args...)
+	convert.Stdin = bytes.NewReader(segment)
+
+	converted, err := convert.Output()
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+
+	// 2. A browser plays it, at the same place on the timeline.
+	probe := exec.CommandContext(t.Context(), ffprobe, "-v", "error", "-f", "mpegts",
+		"-show_entries", "stream=codec_name:format=start_time", "-of", "default=noprint_wrappers=1", "pipe:0")
+	probe.Stdin = bytes.NewReader(converted)
+
+	out, err := probe.Output()
+	if err != nil {
+		t.Fatalf("ffprobe: %v", err)
+	}
+
+	for _, want := range []string{"codec_name=h264", "codec_name=aac", "start_time=101."} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("the converted segment misses %q:\n%s", want, out)
+		}
 	}
 }

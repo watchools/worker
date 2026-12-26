@@ -1,16 +1,21 @@
 package relay
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/watchools/worker/internal/scan"
 	"github.com/watchools/worker/internal/transcode"
 )
 
@@ -61,6 +66,15 @@ type Recording interface {
 // while one is being made.
 type Recordings interface {
 	Recording(key string) (Recording, bool)
+}
+
+// recordingOf is the recording of the channel key, none without recordings.
+func recordingOf(recordings Recordings, key string) (Recording, bool) {
+	if recordings == nil {
+		return nil, false
+	}
+
+	return recordings.Recording(key)
 }
 
 // recordedBody is what POST live adds for a channel served from a recording:
@@ -127,6 +141,15 @@ func (l *Live) startRecorded(w http.ResponseWriter, r *http.Request, session *Se
 		return
 	}
 
+	if failure := l.prepare(r.Context(), ch, timeline.Segments[0].Path); failure != nil {
+		l.drop(session, ch)
+		ch.stop(errStopped)
+		l.log.Printf("Relay session %s: live %d failed: %s.", session.ID(), ch.n, failure.code)
+		writeJSON(w, failure.status, failure.body())
+
+		return
+	}
+
 	l.log.Printf("Relay session %s: live %d serves recording %s.", session.ID(), ch.n, timeline.ID)
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -153,8 +176,7 @@ func (l *Live) attach(session *Session, recording Recording) *channel {
 	}
 
 	old := state.current
-	ch := newChannel(l.policy)
-	ch.n = state.next
+	ch := l.newChannel(session.ID(), state.next)
 	ch.recording = recording
 	ch.unwatch = sync.OnceFunc(recording.Watch())
 	ch.cancel(errFinished)
@@ -208,15 +230,81 @@ func recordedPlaylist(timeline Timeline) string {
 	return out.String()
 }
 
-// recordedSegment serves seg/{i}.ts of a recording.
-func recordedSegment(w http.ResponseWriter, r *http.Request, recording Recording, file string) {
+// conversion is how the segments of a recording a browser cannot play are
+// turned into ones it can, each as it is asked for.
+type conversion struct {
+	args []string
+	// encodes is set when the video is encoded, which takes a slot.
+	encodes bool
+}
+
+// prepare probes the recording ch serves and, unless it is h264 with AAC
+// sound, sets ch to convert its segments as ordinary live converts a channel.
+// A head ffprobe cannot read is served as recorded.
+func (l *Live) prepare(ctx context.Context, ch *channel, path string) *liveFailure {
+	// 1. Probe what the recording starts with.
+	segment, err := os.Open(path)
+	if err != nil {
+		return failed(http.StatusNotFound, "not_found")
+	}
+	defer segment.Close()
+
+	head, err := readHead(segment, l.headBytes)
+
+	var facts scan.Facts
+
+	if err == nil {
+		facts, err = l.probe(ctx, head)
+	}
+
+	if err != nil {
+		l.log.Printf("A recording's codecs are unknown, so it is served as recorded: %v", err)
+
+		return nil
+	}
+
+	other := func(codec string) bool { return codec != string(transcode.AudioAAC) }
+	if facts.VideoCodec == string(transcode.VideoH264) && !slices.ContainsFunc(facts.AudioCodecs, other) {
+		return nil
+	}
+
+	// 2. Pick copy or an encode, as for a channel.
+	video, encoder, err := l.liveVideo(facts)
+	if err != nil {
+		return failed(http.StatusConflict, "no_encoder")
+	}
+
+	args, err := transcode.SegmentArgs(video, facts, encoder)
+
+	switch {
+	case errors.Is(err, transcode.ErrNoEncoder):
+		return failed(http.StatusConflict, "no_encoder")
+	case err != nil:
+		return failed(http.StatusUnprocessableEntity, "unsupported_format")
+	}
+
+	ch.setRate(video)
+	ch.conversion.Store(&conversion{args: args, encodes: video.Codec != transcode.VideoCopy})
+
+	return nil
+}
+
+// recordedSegment serves seg/{i}.ts of the recording ch serves, converted when
+// ch converts.
+func (l *Live) recordedSegment(
+	w http.ResponseWriter,
+	r *http.Request,
+	session *Session,
+	ch *channel,
+	file string,
+) {
 	raw, ok := strings.CutPrefix(file, "seg/")
 	if ok {
 		raw, ok = strings.CutSuffix(raw, ".ts")
 	}
 
 	index, valid := transcode.ParseIndex(raw)
-	segments := recording.Timeline().Segments
+	segments := ch.recording.Timeline().Segments
 
 	if !ok || !valid || index >= len(segments) {
 		writeError(w, http.StatusNotFound, "not_found")
@@ -232,8 +320,45 @@ func recordedSegment(w http.ResponseWriter, r *http.Request, recording Recording
 	}
 	defer segment.Close()
 
-	w.Header().Set("Content-Type", "video/mp2t")
-	http.ServeContent(w, r, "", time.Time{}, segment)
+	convert := ch.conversion.Load()
+	if convert == nil {
+		w.Header().Set("Content-Type", "video/mp2t")
+		http.ServeContent(w, r, "", time.Time{}, segment)
+
+		return
+	}
+
+	if convert.encodes && l.slots != nil {
+		release, ok := l.slots.TakeSlot()
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "busy")
+
+			return
+		}
+		defer release()
+	}
+
+	converted, err := l.convert(r.Context(), convert.args, segment)
+
+	switch {
+	case r.Context().Err() != nil:
+		// The player is gone; nothing reads the answer.
+	case err != nil:
+		l.log.Printf("Relay session %s: live %d: a segment could not be converted.", session.ID(), ch.n)
+		writeError(w, http.StatusInternalServerError, "ffmpeg_failed")
+	default:
+		w.Header().Set("Content-Type", "video/mp2t")
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(converted))
+	}
+}
+
+// convertSegment runs the ffmpeg on PATH over one segment. Its error text is
+// dropped, as a live run's is.
+func convertSegment(ctx context.Context, args []string, segment io.Reader) ([]byte, error) {
+	command := exec.CommandContext(ctx, "ffmpeg", args...)
+	command.Stdin = segment
+
+	return command.Output()
 }
 
 // passRecorded answers a live pass-through of a channel that is being

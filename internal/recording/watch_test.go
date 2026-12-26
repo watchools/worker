@@ -122,3 +122,122 @@ func TestAViewerOfTheChannelGivesItsUpstreamToTheRecording(t *testing.T) {
 		return open == 1
 	})
 }
+
+// miss makes the next lookup of a recording find none, as one made just before
+// the recording was published.
+func (h *harness) miss() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.misses = 1
+}
+
+func TestAViewerWhoAsksAsTheRecordingStartsOpensNoUpstreamOfItsOwn(t *testing.T) {
+	h := newHarness(t)
+	h.schedule(time.Hour)
+	h.run()
+	h.eventually("segments", func() bool { return h.segments() > 0 })
+
+	// 1. The HLS player.
+	viewer := h.viewer()
+	h.miss()
+
+	if answer := viewer.live(); answer.status != http.StatusOK || answer.Recording.ID != idOne {
+		t.Errorf("POST live = %+v", answer)
+	}
+
+	// 2. The pass-through.
+	edge := h.viewer()
+	h.miss()
+
+	response, err := http.Get(edge.session + "/pass/live/4021.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode != http.StatusOK {
+		t.Errorf("pass = %d", response.StatusCode)
+	}
+
+	if opened, _, _ := h.provider.counts(); opened != 1 {
+		t.Errorf("the provider was asked %d times", opened)
+	}
+}
+
+func TestASecondRecordingOfTheChannelLeavesTheFirstOnesViewersAlone(t *testing.T) {
+	h := newHarness(t)
+	now := time.Now()
+	first, second := entry(idOne, now, time.Hour), entry(idTwo, now, time.Hour)
+
+	if err := h.recorder.SetSchedule([]Entry{first, second}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.run()
+	h.eventually("one of them to grow", func() bool {
+		return len(h.recorder.segments(idOne))+len(h.recorder.segments(idTwo)) > 0
+	})
+	h.eventually("the other to wait", func() bool {
+		return strings.Contains(h.logs.String(), "another recording of this channel is running")
+	})
+
+	if answer := h.viewer().live(); answer.status != http.StatusOK || answer.Recording.ID == "" {
+		t.Errorf("POST live = %+v", answer)
+	}
+
+	if _, _, maxOpen := h.provider.counts(); maxOpen != 1 {
+		t.Errorf("%d upstreams at once", maxOpen)
+	}
+}
+
+func TestASwitchToThePassThroughKeepsTheOldLivePlaylist(t *testing.T) {
+	h := newHarness(t)
+	// Ordinary live reads 2 MiB of a channel before it starts ffmpeg.
+	h.provider.first = 12000
+	viewer := h.viewer()
+
+	answer := viewer.live()
+	if answer.status != http.StatusOK {
+		t.Fatalf("POST live = %+v", answer)
+	}
+
+	response, err := http.Get(viewer.session + "/pass/live/4021.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+
+	old := strings.TrimSuffix(answer.HLSURL, "master.m3u8") + "index.m3u8"
+	if status, body := h.get(old); status != http.StatusOK {
+		t.Errorf("the replaced channel's playlist = %d %s", status, body)
+	}
+}
+
+func TestARecordingABrowserCannotPlayIsConvertedAsItIsServed(t *testing.T) {
+	h := newHarness(t)
+	h.audio = "mp2"
+	h.schedule(time.Hour)
+	h.run()
+	h.eventually("segments", func() bool { return h.segments() > 5 })
+
+	answer := h.viewer().live()
+	if answer.status != http.StatusOK || answer.Recording.ID != idOne {
+		t.Fatalf("POST live = %+v", answer)
+	}
+
+	base := strings.TrimSuffix(answer.HLSURL, "master.m3u8")
+
+	if _, playlist := h.get(base + "index.m3u8"); !strings.Contains(playlist, "seg/5.ts") ||
+		!strings.Contains(playlist, "#EXT-X-MEDIA-SEQUENCE:0") {
+		t.Errorf("the playlist is not the whole recording:\n%s", playlist)
+	}
+
+	status, body := h.get(base + "seg/0.ts")
+	args, rest, _ := strings.Cut(body, "\n")
+
+	if status != http.StatusOK || !strings.Contains(args, "-c:v copy -c:a aac -ac 2") ||
+		!strings.Contains(args, "-copyts") || firstPacket(t, rest) != 0 {
+		t.Errorf("seg/0.ts = %d, converted with %q", status, args)
+	}
+}

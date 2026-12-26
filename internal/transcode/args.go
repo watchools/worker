@@ -346,6 +346,39 @@ func AssembleArgs(list, out string) []string {
 // channel. It fails with ErrInvalidSpec for any other video, ErrUnknownFacts
 // for a head without video, and as Args does for an encode it cannot drive.
 func LiveArgs(video VideoSpec, facts scan.Facts, encoder capability.Encoder, outDir string) ([]string, error) {
+	args, err := liveStreams(video, facts, encoder)
+	if err != nil {
+		return nil, err
+	}
+
+	return append(args,
+		"-f", "hls",
+		"-hls_time", strconv.Itoa(LiveSegmentSeconds),
+		"-hls_playlist_type", "event",
+		"-hls_list_size", "0",
+		"-hls_segment_type", "mpegts",
+		"-hls_segment_filename", segmentPattern(SegmentTS, outDir),
+		filepath.Join(outDir, PlaylistName),
+	), nil
+}
+
+// SegmentArgs is the ffmpeg argv that turns one recorded MPEG-TS segment, read
+// from its stdin, into one a browser plays, written to its stdout: video and
+// audio as LiveArgs makes them, the source's timestamps kept, so converted
+// segments play on from one another as the recorded ones would. It fails as
+// LiveArgs does.
+func SegmentArgs(video VideoSpec, facts scan.Facts, encoder capability.Encoder) ([]string, error) {
+	args, err := liveStreams(video, facts, encoder)
+	if err != nil {
+		return nil, err
+	}
+
+	return append(args, "-copyts", "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1"), nil
+}
+
+// liveStreams is the argv of a live run up to its output: the stdin input and
+// the two streams as a browser plays them.
+func liveStreams(video VideoSpec, facts scan.Facts, encoder capability.Encoder) ([]string, error) {
 	// 1. Refuse what a browser could not play before building anything.
 	if facts.VideoCodec == "" {
 		return nil, fmt.Errorf("%w: no video stream", ErrUnknownFacts)
@@ -393,19 +426,10 @@ func LiveArgs(video VideoSpec, facts scan.Facts, encoder capability.Encoder, out
 		"-map", "0:a:0?",
 	)
 
-	// 3. Streams, then the growing playlist.
+	// 3. Streams.
 	args = append(args, output...)
-	args = append(args, audioArgs(LiveAudio)...)
 
-	return append(args,
-		"-f", "hls",
-		"-hls_time", strconv.Itoa(LiveSegmentSeconds),
-		"-hls_playlist_type", "event",
-		"-hls_list_size", "0",
-		"-hls_segment_type", "mpegts",
-		"-hls_segment_filename", segmentPattern(SegmentTS, outDir),
-		filepath.Join(outDir, PlaylistName),
-	), nil
+	return append(args, audioArgs(LiveAudio)...), nil
 }
 
 func (s Spec) validate() error {

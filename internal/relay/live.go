@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/watchools/worker/internal/capability"
@@ -126,6 +127,9 @@ type LiveConfig struct {
 	// Recordings are the channels served from disk instead of an upstream;
 	// nil records none.
 	Recordings Recordings
+	// Convert runs ffmpeg with args on a recorded segment and returns what it
+	// writes; nil runs the one on PATH.
+	Convert func(ctx context.Context, args []string, segment io.Reader) ([]byte, error)
 	// Now is the idle clock; nil is time.Now.
 	Now func() time.Time
 	// Logger takes one line per channel started, failed or ended, naming the
@@ -148,6 +152,7 @@ type Live struct {
 	log      *log.Logger
 	// recordings are the channels served from disk, nil for none.
 	recordings Recordings
+	convert    func(ctx context.Context, args []string, segment io.Reader) ([]byte, error)
 	// clearErr is why the cache directory could not be emptied; every Start
 	// fails with it.
 	clearErr error
@@ -202,6 +207,11 @@ func NewLive(config LiveConfig) *Live {
 		firstWait:   firstSegmentWait,
 		sessions:    map[string]*liveSession{},
 		recordings:  config.Recordings,
+		convert:     config.Convert,
+	}
+
+	if l.convert == nil {
+		l.convert = convertSegment
 	}
 
 	if l.start == nil {
@@ -247,12 +257,10 @@ func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 
 	// A channel that is being recorded is served from its recording, so the
 	// provider sees one connection.
-	if l.recordings != nil {
-		if recording, ok := l.recordings.Recording(targets[0].String()); ok {
-			l.startRecorded(w, r, session, recording)
+	if recording, ok := recordingOf(l.recordings, targets[0].String()); ok {
+		l.startRecorded(w, r, session, recording)
 
-			return
-		}
+		return
 	}
 
 	if l.clearErr != nil {
@@ -264,6 +272,20 @@ func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 	// 2. Take the session's channel slot and its login's connection; the old
 	// upstream is gone on return.
 	ch, refused := l.replace(session, targets[0].String())
+
+	// A recording published while the connection was taken may have found no
+	// stream of this session to stop, or may hold the connection itself, so
+	// it is looked for again.
+	if recording, ok := recordingOf(l.recordings, targets[0].String()); ok {
+		if ch != nil {
+			ch.finish()
+		}
+
+		l.startRecorded(w, r, session, recording)
+
+		return
+	}
+
 	if refused != nil {
 		writeJSON(w, refused.status, refused.body())
 
@@ -343,7 +365,7 @@ func (l *Live) Serve(w http.ResponseWriter, r *http.Request, session *Session) {
 	case file == variantName:
 		l.variant(w, r, session, ch)
 	case ch.recording != nil:
-		recordedSegment(w, r, ch.recording, file)
+		l.recordedSegment(w, r, session, ch, file)
 	default:
 		l.segment(w, r, ch, file)
 	}
@@ -505,7 +527,10 @@ func (l *Live) replace(session *Session, key string) (*channel, *liveFailure) {
 	// the player is told to ask again.
 	hold, err := session.takeStream(key, func() {
 		ch.stop(errReplaced)
-		l.drop(session, ch)
+
+		if _, recorded := recordingOf(l.recordings, key); recorded {
+			l.drop(session, ch)
+		}
 	})
 
 	if old != nil {
@@ -1193,6 +1218,8 @@ type channel struct {
 	// the start and lets go of its recording with unwatch.
 	recording Recording
 	unwatch   func()
+	// conversion is set when recording's segments are converted as served.
+	conversion atomic.Pointer[conversion]
 
 	stateMu   sync.Mutex
 	bandwidth int

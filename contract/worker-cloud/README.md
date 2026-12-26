@@ -123,7 +123,11 @@ or the M3U entry's stream address (an http or https URL), `starts_at` and `ends_
 padding already inside them. The payload replaces the schedule the worker keeps, and it survives a restart.
 
 - A recording that is no longer in the set and whose `ends_at` has not passed is cancelled: it is stopped and what
-  was recorded is kept and reported `done`. One whose `ends_at` has passed is finishing, never cancelled.
+  was recorded is kept and reported `done`; with nothing recorded yet, nothing more is reported. One whose `ends_at`
+  has passed is finishing, never cancelled.
+- Two recordings of one channel at once are not made: the second waits for the first to end.
+- An M3U `channel_ref` is kept in the worker's state file, so that a restart goes on recording; an address that
+  carries a login in itself is therefore on the worker's disk.
 - A recording already `done` or `failed` is not started again. New times of a running recording count at once.
 - A recording is cut at 6 hours. A cut stream is reopened until the slot ends; the gap stays in the playlist.
 - Ack `done`; `failed` with a `detail` for a payload that cannot be read, for an entry that is not as above (the
@@ -183,9 +187,12 @@ is sent.
 upstream; the app finds a recording by asking for its channel. `recording` is `{id, started_at, live_edge_at,
 duration}` and is absent for an ordinary live channel. `hls_url` serves an HLS `EVENT` playlist of the whole
 recording: `#EXT-X-PROGRAM-DATE-TIME` on the first segment and after each gap, `#EXT-X-DISCONTINUITY` at each gap,
-`#EXT-X-ENDLIST` once the recording ended. Video and audio are as the provider sends them, never encoded. A viewer
+`#EXT-X-ENDLIST` once the recording ended. A recording is kept as the provider sends it. One that is H.264 with AAC
+sound is served as kept; any other is converted segment by segment as it is served, as an ordinary live channel would
+be (H.264 video, stereo AAC), over the same playlist, with that channel's 409 `no_encoder` and 503 `busy`. A viewer
 who is watching when the slot ends keeps the segments for as long as they keep asking (30 minutes without a request
-frees them). `GET /v1/r/{token}/pass/live/{id}.ts` of a recorded channel streams the recording from its live edge.
+frees them). `GET /v1/r/{token}/pass/live/{id}.ts` of a recorded channel streams the recording from its live edge,
+as kept.
 
 ## App to cloud
 

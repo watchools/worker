@@ -101,12 +101,18 @@ func (r *Recorder) watched(id string) bool {
 	return watching != nil && watching.count > 0 && time.Since(watching.asked) < r.watchIdle
 }
 
-// publish makes id the recording of the channel key.
-func (r *Recorder) publish(key, id string) {
+// publish makes id the recording of the channel key, unless another one is.
+func (r *Recorder) publish(key, id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if other, ok := r.claims[key]; ok && other != id {
+		return false
+	}
+
 	r.claims[key] = id
+
+	return true
 }
 
 // unpublish ends the serving of id in place of its channel.

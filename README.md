@@ -149,7 +149,7 @@ The worker rescans every folder `--rescan-interval` (`WATCHOOLS_WORKER_RESCAN_IN
 
 A viewer schedules a recording in the app and the worker records the channel; the video never leaves your network. Recording is off until the worker has a directory for it: `--recordings-root <dir>` (`WATCHOOLS_WORKER_RECORDINGS_ROOT`, or `watchools-worker install --recordings-root <dir>`), which must not be or hold a media or uploads root and must be writable by the worker (the `watchools-worker` user on Linux, uid 10001 in Docker). It needs `ffmpeg`: the stream is cut into segments and joined into one Matroska file without encoding.
 
-While a recording runs it can be watched from its start or at the live edge, over the same single connection to your provider. A recording is at most 6 hours, and the worker stops it rather than leave less than 2 GiB free beside what assembling it needs. Recordings the app marks for deletion are removed; the worker only ever deletes files it recorded itself.
+While a recording runs it can be watched from its start or at the live edge, over the same single connection to your provider. A recording a browser cannot play (other than H.264 with AAC sound) is converted as it is served. A recording is at most 6 hours, and the worker stops it rather than leave less than 2 GiB free beside what assembling it needs. Recordings the app marks for deletion are removed; the worker only ever deletes files it recorded itself.
 
 ## Subtitles
 

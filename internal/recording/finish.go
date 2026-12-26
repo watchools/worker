@@ -81,7 +81,7 @@ func (r *Recorder) finishEmpty(id string) {
 		return
 	}
 
-	if item.Cancelled && item.Failure == "" && !item.Delete {
+	if item.Cancelled && !item.Delete {
 		r.store.Remove(id)
 
 		if err := r.removeWork(id); err != nil {
@@ -166,7 +166,12 @@ func (r *Recorder) assembleFile(ctx context.Context, id string, segments []relay
 		return fmt.Errorf("read the assembled file: %w", err)
 	}
 
-	// 3. Name it, then move it: only a whole file appears in the folder.
+	// 3. It is on disk before it has a name, since the segments go next.
+	if err := syncFile(whole); err != nil {
+		return err
+	}
+
+	// 4. Name it, then move it: only a whole file appears in the folder.
 	r.name(id, name)
 
 	if err := os.Rename(whole, target); err != nil {
@@ -176,6 +181,19 @@ func (r *Recorder) assembleFile(ctx context.Context, id string, segments []relay
 	}
 
 	r.keep(id, name, info.Size())
+
+	return nil
+}
+
+func syncFile(path string) error {
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("open the assembled file: %w", err)
+	}
+
+	if err := errors.Join(file.Sync(), file.Close()); err != nil {
+		return fmt.Errorf("write the assembled file out: %w", err)
+	}
 
 	return nil
 }

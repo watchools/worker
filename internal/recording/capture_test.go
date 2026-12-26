@@ -158,3 +158,26 @@ func TestAScheduleReplacedWhileOneRunsStopsItAndKeepsItsSegments(t *testing.T) {
 		t.Errorf("opened = %d, segments = %d", opened, h.segments())
 	}
 }
+
+func TestARecordingCancelledBeforeAnythingWasWrittenIsForgotten(t *testing.T) {
+	h := newHarness(t)
+	h.provider.answer(http.StatusInternalServerError)
+	h.schedule(time.Hour)
+	h.run()
+	h.eventually("a try", func() bool { return strings.Contains(h.logs.String(), "trying again") })
+
+	if err := h.recorder.SetSchedule(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	h.eventually("the record to go", func() bool {
+		h.recorder.mu.Lock()
+		defer h.recorder.mu.Unlock()
+
+		return h.recorder.store.Find(idOne) == nil
+	})
+
+	for _, report := range h.reported() {
+		t.Errorf("a cancelled recording was reported %+v", report)
+	}
+}

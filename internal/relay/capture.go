@@ -124,13 +124,14 @@ func (r *Relay) yield(key string) {
 	r.mu.Unlock()
 
 	for _, session := range sessions {
+		// The connection is taken back here and not left to the stream's
+		// handler: one writing to a player that stopped reading does not
+		// return.
 		session.holdMu.Lock()
-		hold := session.hold.Load()
-		session.holdMu.Unlock()
-
-		if hold != nil && hold.key == key {
-			hold.stop()
+		if hold := session.hold.Load(); hold != nil && hold.key == key {
+			session.stopHeld()
 		}
+		session.holdMu.Unlock()
 	}
 }
 

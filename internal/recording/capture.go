@@ -338,7 +338,9 @@ func (r *Recorder) attempt(ctx context.Context, upstream *relay.Relay, id string
 	if held.release == nil {
 		// Published before the claim, so a viewer of this channel who asks
 		// again from here on gets the recording and no upstream of its own.
-		r.publish(held.channel.Key(), id)
+		if !r.publish(held.channel.Key(), id) {
+			return 0, errors.New("another recording of this channel is running")
+		}
 
 		release, err := upstream.Claim(held.session, held.channel)
 		if errors.Is(err, relay.ErrBusy) {
