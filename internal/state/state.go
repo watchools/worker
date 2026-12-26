@@ -84,12 +84,18 @@ func (s *State) Save() error {
 		return fmt.Errorf("encode state: %w", err)
 	}
 
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+	return replaceFile(s.dir, FileName, raw)
+}
+
+// replaceFile writes raw as name in dir: a temp file in the same directory is
+// written, fsynced and renamed over it, mode 0600.
+func replaceFile(dir, name string, raw []byte) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
 
-	// 2. Temp file beside the target: rename is only atomic within one filesystem.
-	tmp, err := os.CreateTemp(s.dir, FileName+".*.tmp")
+	// 1. Temp file beside the target: rename is only atomic within one filesystem.
+	tmp, err := os.CreateTemp(dir, name+".*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp state: %w", err)
 	}
@@ -100,8 +106,8 @@ func (s *State) Save() error {
 		return err
 	}
 
-	// 3. Swap it in.
-	if err := os.Rename(tmp.Name(), filepath.Join(s.dir, FileName)); err != nil {
+	// 2. Swap it in.
+	if err := os.Rename(tmp.Name(), filepath.Join(dir, name)); err != nil {
 		_ = os.Remove(tmp.Name())
 
 		return fmt.Errorf("replace state: %w", err)

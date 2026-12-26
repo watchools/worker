@@ -206,6 +206,14 @@ type PollRequest struct {
 	// Uploads is whether the owner set an uploads root, so the app may offer
 	// an upload; omitted when false.
 	Uploads bool `json:"uploads,omitempty"`
+	// Recordings announces the recordings directory (protocol 5); omitted
+	// while the worker has none or was never sent a schedule.
+	Recordings *RecordingsDirectory `json:"recordings,omitempty"`
+}
+
+// RecordingsDirectory is the folder finished recordings are written into.
+type RecordingsDirectory struct {
+	Path string `json:"path"`
 }
 
 // Tunnel is the Cloudflare Tunnel the cloud provisioned for the worker. The
@@ -240,6 +248,9 @@ type PollResponse struct {
 	// WebOrigins are the web app origins (protocol 3) the LAN server answers
 	// with CORS headers; empty when the cloud names none or predates them.
 	WebOrigins []string `json:"web_origins,omitempty"`
+	// RecordingsFolderID is the cloud's folder of the announced recordings
+	// directory; empty without one.
+	RecordingsFolderID string `json:"recordings_folder_id,omitempty"`
 }
 
 // TreeRoot is one root's directories as PUT /tree carries them.
