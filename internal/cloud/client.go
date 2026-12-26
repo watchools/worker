@@ -450,8 +450,8 @@ func (c *Client) UploadTree(ctx context.Context, roots []TreeRoot) error {
 	}
 
 	err := c.send(ctx, http.MethodPut, "/worker/tree", true, body, nil)
-	if statusErr, ok := errors.AsType[*unexpectedStatus](err); ok &&
-		(statusErr.status == http.StatusNotFound || statusErr.status == http.StatusMethodNotAllowed) {
+	if statusErr, ok := errors.AsType[*StatusError](err); ok &&
+		(statusErr.Status == http.StatusNotFound || statusErr.Status == http.StatusMethodNotAllowed) {
 		return fmt.Errorf("%w: %w", ErrTreeUnsupported, err)
 	}
 
@@ -476,6 +476,37 @@ func (c *Client) RelayCredentials(ctx context.Context, grant string) (RelayCrede
 	}
 
 	return answer.Credential, answer.MaxConnections, nil
+}
+
+// RecordingGrant asks for the relay grant of a recording's source. An answer
+// other than a grant is a *StatusError.
+func (c *Client) RecordingGrant(ctx context.Context, id string) (string, error) {
+	var answer struct {
+		Grant string `json:"grant"`
+	}
+
+	path := "/worker/recordings/" + url.PathEscape(id) + "/relay-grant"
+	if err := c.call(ctx, path, true, map[string]string{}, &answer); err != nil {
+		return "", err
+	}
+
+	return answer.Grant, nil
+}
+
+// RecordingReport is the body of a recording's report. Every key is sent, as
+// null when unknown.
+type RecordingReport struct {
+	Status    string  `json:"status"`
+	SizeBytes *int64  `json:"size_bytes"`
+	FolderID  *string `json:"folder_id"`
+	PathHash  *string `json:"path_hash"`
+	Error     *string `json:"error"`
+}
+
+// ReportRecording tells the cloud where a recording stands. An answer other
+// than a success is a *StatusError.
+func (c *Client) ReportRecording(ctx context.Context, id string, report RecordingReport) error {
+	return c.call(ctx, "/worker/recordings/"+url.PathEscape(id)+"/report", true, report, nil)
 }
 
 // Unpair deletes this worker from the cloud. A cloud that already forgot the
@@ -607,18 +638,18 @@ func statusError(path string, response *http.Response) error {
 		}
 	}
 
-	return &unexpectedStatus{
+	return &StatusError{
 		path:   path,
-		status: response.StatusCode,
+		Status: response.StatusCode,
 	}
 }
 
-// unexpectedStatus is an answer no typed error covers.
-type unexpectedStatus struct {
+// StatusError is an answer no other typed error covers.
+type StatusError struct {
 	path   string
-	status int
+	Status int
 }
 
-func (e *unexpectedStatus) Error() string {
-	return fmt.Sprintf("%s: unexpected status %d", e.path, e.status)
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("%s: unexpected status %d", e.path, e.Status)
 }

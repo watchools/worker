@@ -93,7 +93,9 @@ func loginKey(credential Credential, base *url.URL) string {
 // stops the one it replaces and takes its connection over.
 type streamHold struct {
 	session *Session
-	slot    atomic.Pointer[loginSlot]
+	// key is the upstream URL streamed, login included: never logged.
+	key  string
+	slot atomic.Pointer[loginSlot]
 	// stop closes the upstream and returns once it is closed.
 	stop func()
 }
@@ -104,7 +106,7 @@ type streamHold struct {
 // could take the connection; with none to take over, the login is counted
 // anew, errLoginBusy when it is at its limit. errSessionEnded once the
 // session ended, whose end stopped what it held.
-func (s *Session) takeStream(stop func()) (*streamHold, error) {
+func (s *Session) takeStream(key string, stop func()) (*streamHold, error) {
 	s.holdMu.Lock()
 	defer s.holdMu.Unlock()
 
@@ -132,7 +134,7 @@ func (s *Session) takeStream(stop func()) (*streamHold, error) {
 		slot = taken
 	}
 
-	hold := &streamHold{session: s, stop: stop}
+	hold := &streamHold{session: s, key: key, stop: stop}
 	hold.slot.Store(slot)
 	s.hold.Store(hold)
 

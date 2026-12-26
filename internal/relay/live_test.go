@@ -1731,7 +1731,7 @@ func TestLiveThroughRealFFmpeg(t *testing.T) {
 			}
 
 			lh := newLiveHarness(t)
-			lh.handle.start = startLiveFFmpeg
+			lh.handle.start = StartFFmpeg
 			lh.handle.probe = probeHead
 			lh.handle.headBytes = defaultHeadBytes
 			lh.handle.wait = 30 * time.Second

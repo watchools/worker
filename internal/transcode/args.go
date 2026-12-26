@@ -292,6 +292,32 @@ func SubtitleArgs(facts scan.Facts, input string, outputs []SubtitleOutput) ([]s
 	return args, nil
 }
 
+// RecordArgs is the ffmpeg argv of a recording: MPEG-TS from its stdin
+// (LiveInput), the only thing it may open, cut at keyframes into an EVENT
+// playlist of .ts segments in outDir. The video and every audio stream are
+// copied, never encoded.
+func RecordArgs(outDir string) []string {
+	return []string{
+		"-hide_banner",
+		"-nostdin",
+		"-loglevel", "error",
+		"-y",
+		"-protocol_whitelist", "pipe",
+		"-f", "mpegts",
+		"-i", LiveInput,
+		"-map", "0:V?",
+		"-map", "0:a?",
+		"-c", "copy",
+		"-f", "hls",
+		"-hls_time", strconv.Itoa(LiveSegmentSeconds),
+		"-hls_playlist_type", "event",
+		"-hls_list_size", "0",
+		"-hls_segment_type", "mpegts",
+		"-hls_segment_filename", segmentPattern(SegmentTS, outDir),
+		filepath.Join(outDir, PlaylistName),
+	}
+}
+
 // LiveArgs is the ffmpeg argv of a relayed live channel: it reads MPEG-TS
 // from its stdin (LiveInput), the only thing it may open, and writes an
 // EVENT playlist of LiveSegmentSeconds .ts segments into outDir, audio as

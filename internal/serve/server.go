@@ -228,6 +228,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(writer, r)
 }
 
+// Relay is the server's relay, which the recorder opens its channels on so
+// they count against the same logins.
+func (s *Server) Relay() *relay.Relay {
+	return s.relay
+}
+
 // RevokeAll ends every session (the cloud's revoke command without a jti),
 // killing the ffmpeg of each and dropping every relay credential.
 func (s *Server) RevokeAll() {

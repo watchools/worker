@@ -373,7 +373,7 @@ func (r *Relay) openSession(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	var held login
+	var sent *login
 
 	if body.Credential != nil {
 		base, guide, ok := checkCredential(*body.Credential)
@@ -383,69 +383,24 @@ func (r *Relay) openSession(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 
-		held = login{credential: *body.Credential, userAgent: body.UserAgent, base: base, guide: guide}
+		sent = &login{credential: *body.Credential, userAgent: body.UserAgent, base: base, guide: guide}
 	}
 
-	// 2. Check the grant without spending it; only a relay grant opens a relay
-	// session.
-	claims, err := r.verifier.Check(body.Grant, grant.KindRelay)
-	if err != nil {
-		status := http.StatusUnauthorized
-		if errors.Is(err, grant.ErrKind) {
-			status = http.StatusForbidden
-		}
-
-		writeError(w, status, grant.ErrorCode(err))
+	// 2. Check the grant, take its login and spend it.
+	claims, held, status, code := r.admit(req.Context(), body.Grant, sent)
+	if code != "" {
+		writeError(w, status, code)
 
 		return
 	}
 
-	// 3. A grant alone (protocol 4) is traded at the cloud for its source's
-	// login, so the app never holds it.
-	if body.Credential == nil {
-		held, status, code = r.cloudLogin(req.Context(), body.Grant)
-		if code != "" {
-			r.log.Printf("Relay grant for source %s refused: %s.", claims.Src, code)
-			writeError(w, status, code)
-
-			return
-		}
-	}
-
-	// 4. The credential must be for the provider host the cloud signed; the
-	// guide alone may live elsewhere, under the dial policy. A grant turned
-	// away here is still unspent, so the app can retry it with the right host.
-	if claimed, ok := canonicalHost(claims.Host); !ok || claimed != hostOf(held.base) {
-		writeError(w, http.StatusForbidden, "wrong_host")
-
-		return
-	}
-
-	// 5. Spend the jti last: a grant opens one session, and a replay stops here.
-	if err := r.verifier.Spend(claims); err != nil {
-		writeError(w, http.StatusUnauthorized, grant.ErrorCode(err))
-
-		return
-	}
-
-	// 6. Hold the credential in memory under a fresh token.
+	// 3. Hold the credential in memory under a fresh token.
 	now := r.now()
 	token := base64.RawURLEncoding.EncodeToString(randomBytes(tokenBytes))
-	session := &Session{
-		id:             hex.EncodeToString(randomBytes(idBytes)),
-		token:          token,
-		jti:            claims.JTI,
-		source:         claims.Src,
-		credential:     held.credential,
-		base:           held.base,
-		guide:          held.guide,
-		userAgent:      held.userAgent,
-		url:            r.base(req) + "/v1/r/" + token,
-		expires:        now.Add(SessionLifetime),
-		limits:         r.limits,
-		loginKey:       loginKey(held.credential, held.base),
-		maxConnections: held.maxConnections,
-	}
+	session := r.newSession(claims, held)
+	session.token = token
+	session.url = r.base(req) + "/v1/r/" + token
+	session.expires = now.Add(SessionLifetime)
 
 	r.store(session, now)
 	r.log.Printf("Relay session %s opened for source %s.", session.id, session.source)
@@ -454,6 +409,66 @@ func (r *Relay) openSession(w http.ResponseWriter, req *http.Request) {
 		"relay_url": session.url,
 		"pass_url":  session.url + "/pass",
 	})
+}
+
+// admit checks the relay grant raw, takes the login the app sent (held) or,
+// when it sent none, the cloud's, and spends the grant; on failure it returns
+// the status and code to answer.
+func (r *Relay) admit(ctx context.Context, raw string, held *login) (grant.Claims, login, int, string) {
+	// 1. Check the grant without spending it; only a relay grant opens a relay
+	// session.
+	claims, err := r.verifier.Check(raw, grant.KindRelay)
+	if err != nil {
+		status := http.StatusUnauthorized
+		if errors.Is(err, grant.ErrKind) {
+			status = http.StatusForbidden
+		}
+
+		return grant.Claims{}, login{}, status, grant.ErrorCode(err)
+	}
+
+	// 2. A grant alone (protocol 4) is traded at the cloud for its source's
+	// login, so the app never holds it.
+	if held == nil {
+		fetched, status, code := r.cloudLogin(ctx, raw)
+		if code != "" {
+			r.log.Printf("Relay grant for source %s refused: %s.", claims.Src, code)
+
+			return grant.Claims{}, login{}, status, code
+		}
+
+		held = &fetched
+	}
+
+	// 3. The credential must be for the provider host the cloud signed; the
+	// guide alone may live elsewhere, under the dial policy. A grant turned
+	// away here is still unspent, so the app can retry it with the right host.
+	if claimed, ok := canonicalHost(claims.Host); !ok || claimed != hostOf(held.base) {
+		return grant.Claims{}, login{}, http.StatusForbidden, "wrong_host"
+	}
+
+	// 4. Spend the jti last: a grant opens one session, and a replay stops here.
+	if err := r.verifier.Spend(claims); err != nil {
+		return grant.Claims{}, login{}, http.StatusUnauthorized, grant.ErrorCode(err)
+	}
+
+	return claims, *held, 0, ""
+}
+
+// newSession is a session holding held, in no table and with no token.
+func (r *Relay) newSession(claims grant.Claims, held login) *Session {
+	return &Session{
+		id:             hex.EncodeToString(randomBytes(idBytes)),
+		jti:            claims.JTI,
+		source:         claims.Src,
+		credential:     held.credential,
+		base:           held.base,
+		guide:          held.guide,
+		userAgent:      held.userAgent,
+		limits:         r.limits,
+		loginKey:       loginKey(held.credential, held.base),
+		maxConnections: held.maxConnections,
+	}
 }
 
 // cloudLogin fetches the login of raw, a checked relay grant, from the cloud;

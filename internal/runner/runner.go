@@ -370,6 +370,16 @@ func (r *Runner) runSession(ctx context.Context) error {
 
 	r.activate()
 
+	// The schedule runs beside the poll loop and on its own clock, so an
+	// unreachable cloud does not stop a slot from starting. Its streams close
+	// before the server they belong to does.
+	var recordings sync.WaitGroup
+	defer recordings.Wait()
+	defer cancel()
+
+	upstream := r.server.Relay()
+	recordings.Go(func() { r.recorder.Run(session, upstream) })
+
 	return r.poll(session)
 }
 
@@ -552,6 +562,7 @@ func (r *Runner) openRecordings() error {
 		Store:  store,
 		Now:    r.trust.now,
 		Logger: r.log,
+		Grant:  r.client.RecordingGrant,
 	})
 
 	return nil

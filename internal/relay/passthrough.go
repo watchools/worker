@@ -65,7 +65,7 @@ func (r *Relay) pass(w http.ResponseWriter, req *http.Request, session *Session)
 
 	conns := &connSet{}
 
-	hold, err := session.takeStream(func() {
+	hold, err := session.takeStream(target.String(), func() {
 		cancel(errReplaced)
 		conns.closeConns()
 	})

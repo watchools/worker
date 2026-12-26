@@ -5,16 +5,28 @@
 package recording
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"os/exec"
 	"regexp"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/watchools/worker/internal/relay"
 	"github.com/watchools/worker/internal/state"
+	"github.com/watchools/worker/internal/upload"
+)
+
+const (
+	// minFree is the disk space a recording leaves free on the recordings
+	// directory's volume, on top of what it needs to be assembled.
+	minFree = 2 << 30
+	// maxLength is the longest one recording runs.
+	maxLength = 6 * time.Hour
 )
 
 // uuidPattern is the only shape of an id the recorder takes: it names a
@@ -63,6 +75,11 @@ type Config struct {
 	Now func() time.Time
 	// Logger takes lines naming recording ids only; nil discards them.
 	Logger *log.Logger
+	// Grant asks the cloud for the relay grant of a recording's source.
+	Grant func(ctx context.Context, id string) (string, error)
+	// Start runs the ffmpeg that cuts a stream into segments; nil runs the one
+	// on PATH.
+	Start relay.LiveStarter
 }
 
 // Recorder carries out the recordings schedule. It is safe for concurrent use.
@@ -71,18 +88,65 @@ type Recorder struct {
 	now func() time.Time
 	log *log.Logger
 
-	// mu guards store and everything it holds.
+	grant func(ctx context.Context, id string) (string, error)
+	start relay.LiveStarter
+	// findFFmpeg is nil when the caller runs its own.
+	findFFmpeg func() error
+	free       func(path string) (uint64, error)
+
+	// minFree and maxLength bound a recording. tick is how often the schedule
+	// and a running slot are looked at, diskEvery how often the disk is;
+	// retryFirst and retryMax bound the wait before a cut stream is reopened;
+	// stallAfter cuts a stream that sends nothing; grace is what ffmpeg has to
+	// close its last segment. Tests shorten them.
+	minFree    uint64
+	maxLength  time.Duration
+	tick       time.Duration
+	diskEvery  time.Duration
+	retryFirst time.Duration
+	retryMax   time.Duration
+	stallAfter time.Duration
+	grace      time.Duration
+
+	// wake makes the schedule look at once.
+	wake chan struct{}
+
+	// mu guards store, everything it holds, and active.
 	mu    sync.Mutex
 	store *state.Recordings
+	// active are the recordings a goroutine is carrying out.
+	active map[string]bool
 }
 
 // New builds a Recorder for config.
 func New(config Config) *Recorder {
 	r := &Recorder{
-		dir:   config.Dir,
-		now:   config.Now,
-		log:   config.Logger,
-		store: config.Store,
+		dir:        config.Dir,
+		now:        config.Now,
+		log:        config.Logger,
+		grant:      config.Grant,
+		start:      config.Start,
+		free:       upload.FreeSpace,
+		minFree:    minFree,
+		maxLength:  maxLength,
+		tick:       500 * time.Millisecond,
+		diskEvery:  5 * time.Second,
+		retryFirst: time.Second,
+		retryMax:   30 * time.Second,
+		stallAfter: relay.Timeout,
+		grace:      15 * time.Second,
+		wake:       make(chan struct{}, 1),
+		store:      config.Store,
+		active:     map[string]bool{},
+	}
+
+	if r.start == nil {
+		r.start = relay.StartFFmpeg
+		r.findFFmpeg = func() error {
+			_, err := exec.LookPath("ffmpeg")
+
+			return err
+		}
 	}
 
 	if r.now == nil {
@@ -147,7 +211,25 @@ func (r *Recorder) SetSchedule(entries []Entry) error {
 		problems = append(problems, err)
 	}
 
+	r.poke()
+
 	return errors.Join(problems...)
+}
+
+// poke wakes the schedule without waiting for it.
+func (r *Recorder) poke() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+// save writes the store; a failure is logged, as memory holds the change and
+// the next one saves again. mu is held.
+func (r *Recorder) save() {
+	if err := r.store.Save(); err != nil {
+		r.log.Printf("Saving the recordings: %v", err)
+	}
 }
 
 // upsert adds entry or moves the known recording to what it says. Its phase

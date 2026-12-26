@@ -199,7 +199,7 @@ func NewLive(config LiveConfig) *Live {
 	}
 
 	if l.start == nil {
-		l.start = startLiveFFmpeg
+		l.start = StartFFmpeg
 	}
 
 	if l.probe == nil {
@@ -247,7 +247,7 @@ func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 
 	// 2. Take the session's channel slot and its login's connection; the old
 	// upstream is gone on return.
-	ch, refused := l.replace(session)
+	ch, refused := l.replace(session, targets[0].String())
 	if refused != nil {
 		writeJSON(w, refused.status, refused.body())
 
@@ -372,12 +372,7 @@ func liveTarget(w http.ResponseWriter, r *http.Request, session *Session) ([]*ur
 			return nil, "", "invalid_stream"
 		}
 
-		targets := []*url.URL{
-			xtreamLiveURL(session, *body.StreamID, ".ts"),
-			xtreamLiveURL(session, *body.StreamID, ".m3u8"),
-		}
-
-		return targets, "stream " + *body.StreamID, ""
+		return xtreamLiveTargets(session, *body.StreamID), "stream " + *body.StreamID, ""
 	case SourceM3U:
 		if body.EntryURL == nil || body.StreamID != nil {
 			return nil, "", "invalid_request"
@@ -394,6 +389,15 @@ func liveTarget(w http.ResponseWriter, r *http.Request, session *Session) ([]*ur
 	}
 
 	return nil, "", "invalid_request"
+}
+
+// xtreamLiveTargets is an Xtream channel's .ts stream, then its .m3u8
+// playlist.
+func xtreamLiveTargets(session *Session, id string) []*url.URL {
+	return []*url.URL{
+		xtreamLiveURL(session, id, ".ts"),
+		xtreamLiveURL(session, id, ".m3u8"),
+	}
 }
 
 // validStreamID reports an Xtream stream id: ASCII digits only, so it cannot
@@ -441,7 +445,7 @@ func xtreamStreamURL(session *Session, kind string, file string) *url.URL {
 // another session to take in between. It answers 404 not_found, and nothing
 // changed, once the session ended, and 503 provider_busy when the login has no
 // free connection.
-func (l *Live) replace(session *Session) (*channel, *liveFailure) {
+func (l *Live) replace(session *Session, key string) (*channel, *liveFailure) {
 	l.mu.Lock()
 
 	// The relay turns Ended true before it calls End, and End takes l.mu to
@@ -476,7 +480,7 @@ func (l *Live) replace(session *Session) (*channel, *liveFailure) {
 
 	// The hold stops what the session held before, the old channel or a
 	// pass-through, after taking its connection.
-	hold, err := session.takeStream(func() { ch.stop(errReplaced) })
+	hold, err := session.takeStream(key, func() { ch.stop(errReplaced) })
 
 	if old != nil {
 		old.stop(errReplaced)
@@ -611,21 +615,7 @@ func (l *Live) open(r *http.Request, session *Session, ch *channel, targets []*u
 	// elsewhere stays public-only.
 	ctx := WithLANHost(ch.ctx, session.base.Hostname())
 
-	// 3. Try each target while the one before answered no channel; the last
-	// failure is the answer. Each failed target's body is closed first.
-	var (
-		body    io.ReadCloser
-		head    []byte
-		failure *liveFailure
-	)
-
-	for _, target := range targets {
-		body, head, failure = l.fetchChannel(ctx, session, ch, target)
-		if failure == nil || !failure.fallback {
-			break
-		}
-	}
-
+	body, head, failure := fetchTargets(ctx, session, ch, targets, l.headBytes)
 	if failure != nil {
 		ch.finish()
 
@@ -646,14 +636,40 @@ func (l *Live) open(r *http.Request, session *Session, ch *channel, targets []*u
 	return nil
 }
 
+// fetchTargets tries each target while the one before answered no channel;
+// the last failure is the answer. Each failed target's body is closed first.
+func fetchTargets(
+	ctx context.Context,
+	session *Session,
+	ch *channel,
+	targets []*url.URL,
+	headBytes int,
+) (io.ReadCloser, []byte, *liveFailure) {
+	var (
+		body    io.ReadCloser
+		head    []byte
+		failure *liveFailure
+	)
+
+	for _, target := range targets {
+		body, head, failure = fetchChannel(ctx, session, ch, target, headBytes)
+		if failure == nil || !failure.fallback {
+			break
+		}
+	}
+
+	return body, head, failure
+}
+
 // fetchChannel GETs target and returns the channel's MPEG-TS, the answer's
 // body or, when the answer is an HLS playlist, the stream of its segments,
 // with its head already read off. On failure nothing stays open.
-func (l *Live) fetchChannel(
+func fetchChannel(
 	ctx context.Context,
 	session *Session,
 	ch *channel,
 	target *url.URL,
+	headBytes int,
 ) (io.ReadCloser, []byte, *liveFailure) {
 	// 1. Fetch with nothing the browser sent but the session's user agent.
 	upstream, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
@@ -721,7 +737,7 @@ func (l *Live) fetchChannel(
 	}
 
 	// 4. Read and check the head.
-	head, err := l.readHead(headFrom)
+	head, err := readHead(headFrom, headBytes)
 	if err != nil {
 		_ = body.Close()
 
@@ -804,8 +820,8 @@ func hlsFailure(ch *channel, err error) *liveFailure {
 
 // readHead returns the first headBytes of body, fewer when body ends first,
 // or errNotMPEGTS for a head that is no MPEG-TS.
-func (l *Live) readHead(body io.Reader) ([]byte, error) {
-	head := make([]byte, l.headBytes)
+func readHead(body io.Reader, headBytes int) ([]byte, error) {
+	head := make([]byte, headBytes)
 
 	n, err := io.ReadFull(body, head)
 	head = head[:n]
@@ -1023,7 +1039,7 @@ func (l *Live) variant(w http.ResponseWriter, r *http.Request, session *Session,
 
 	target := float64(transcode.LiveSegmentSeconds)
 	for _, entry := range entries {
-		target = max(target, entry.duration)
+		target = max(target, entry.Duration)
 	}
 
 	var out strings.Builder
@@ -1032,7 +1048,7 @@ func (l *Live) variant(w http.ResponseWriter, r *http.Request, session *Session,
 	out.WriteString("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n")
 
 	for _, entry := range entries {
-		fmt.Fprintf(&out, "#EXTINF:%s,\nseg/%d.ts\n", entry.extinf, entry.index)
+		fmt.Fprintf(&out, "#EXTINF:%s,\nseg/%d.ts\n", entry.Extinf, entry.Index)
 	}
 
 	if ended {
@@ -1156,17 +1172,24 @@ type channel struct {
 // stays on the host each fetch starts on (FR-14), so a provider's redirect
 // cannot send the login's stream elsewhere.
 func (l *Live) newChannel(sessionID string, n int) *channel {
+	ch := newChannel(l.policy)
+	ch.n = n
+	ch.dir = filepath.Join(l.dir, sessionID, strconv.Itoa(n))
+
+	return ch
+}
+
+// newChannel is a channel with its client and nothing fetched.
+func newChannel(policy Policy) *channel {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	ch := &channel{
-		n:         n,
-		dir:       filepath.Join(l.dir, sessionID, strconv.Itoa(n)),
 		ctx:       ctx,
 		cancel:    cancel,
 		done:      make(chan struct{}),
 		bandwidth: copyBandwidth,
 	}
 
-	ch.client = tracked(l.policy, &ch.connSet).BoundClient()
+	ch.client = tracked(policy, &ch.connSet).BoundClient()
 
 	return ch
 }
@@ -1301,59 +1324,16 @@ func (c *channel) rate() int {
 	return c.bandwidth
 }
 
-// playlistEntry is one complete segment of ffmpeg's playlist.
-type playlistEntry struct {
-	index    int
-	extinf   string
-	duration float64
-}
-
-// playlist reads the segments ffmpeg listed, which it does only once a
-// segment is closed, and whether it wrote the end of the list.
-func (c *channel) playlist() ([]playlistEntry, bool) {
-	raw, err := os.ReadFile(filepath.Join(c.dir, transcode.PlaylistName))
-	if err != nil {
-		return nil, false
-	}
-
-	var (
-		entries []playlistEntry
-		extinf  string
-		ended   bool
-	)
-
-	for line := range strings.Lines(string(raw)) {
-		line = strings.TrimSpace(line)
-
-		switch {
-		case line == "#EXT-X-ENDLIST":
-			ended = true
-		case strings.HasPrefix(line, "#EXTINF:"):
-			extinf, _, _ = strings.Cut(strings.TrimPrefix(line, "#EXTINF:"), ",")
-		case line != "" && !strings.HasPrefix(line, "#"):
-			raw, ok := strings.CutSuffix(line, ".ts")
-			index, valid := transcode.ParseIndex(raw)
-			duration, err := strconv.ParseFloat(extinf, 64)
-
-			if ok && valid && err == nil && duration > 0 {
-				entries = append(entries, playlistEntry{
-					index:    index,
-					extinf:   extinf,
-					duration: duration,
-				})
-			}
-
-			extinf = ""
-		}
-	}
-
-	return entries, ended
+// playlist reads the segments ffmpeg listed and whether it wrote the end of
+// the list.
+func (c *channel) playlist() ([]transcode.LiveSegment, bool) {
+	return transcode.ReadLivePlaylist(c.dir)
 }
 
 // awaitSegment returns the playlist once it lists a complete segment or its
 // end, once the channel finished, once ctx ended, or at deadline, whichever
 // comes first.
-func (c *channel) awaitSegment(ctx context.Context, deadline time.Time) ([]playlistEntry, bool) {
+func (c *channel) awaitSegment(ctx context.Context, deadline time.Time) ([]transcode.LiveSegment, bool) {
 	for {
 		// A channel seen finished before the read has nothing more to write.
 		finished := c.finished()
@@ -1376,7 +1356,7 @@ func (c *channel) complete(index int) bool {
 	entries, _ := c.playlist()
 
 	for _, entry := range entries {
-		if entry.index == index {
+		if entry.Index == index {
 			return true
 		}
 	}
@@ -1396,7 +1376,7 @@ func (c *channel) trim() {
 		return
 	}
 
-	keepFrom := entries[len(entries)-1].index - liveKeep
+	keepFrom := entries[len(entries)-1].Index - liveKeep
 
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
@@ -1467,11 +1447,11 @@ type liveProcess struct {
 	err     error
 }
 
-// startLiveFFmpeg runs the ffmpeg on PATH reading stdin. Its stdout and
+// StartFFmpeg runs the ffmpeg on PATH reading stdin. Its stdout and
 // stderr go nowhere, so nothing it says about its input reaches a log. It
 // needs no process group: it starts no child, and a worker that dies closes
 // the pipe, which ends ffmpeg at EOF.
-func startLiveFFmpeg(args []string, stdin *os.File) (transcode.Process, error) {
+func StartFFmpeg(args []string, stdin *os.File) (transcode.Process, error) {
 	defer stdin.Close()
 
 	command := exec.Command("ffmpeg", args...)

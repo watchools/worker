@@ -1,0 +1,160 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/url"
+	"time"
+)
+
+// captureHeadBytes is how much of a captured channel is read, to see that it
+// is MPEG-TS, before the stream is handed out.
+const captureHeadBytes = 64 << 10
+
+// ErrBusy is a login with no free connection.
+var ErrBusy = errors.New("relay: login at its connection limit")
+
+// GrantError is a relay grant that opened nothing; Code is what an app would
+// have been answered.
+type GrantError struct {
+	Code string
+}
+
+func (e *GrantError) Error() string {
+	return "relay: grant refused: " + e.Code
+}
+
+// DialError is a channel that could not be opened. Code is what an app would
+// have been answered and Status the provider's answer, 0 when it gave none.
+// It never carries the URL, which holds the login.
+type DialError struct {
+	Code   string
+	Status int
+}
+
+func (e *DialError) Error() string {
+	return "relay: channel not opened: " + e.Code
+}
+
+// Channel is one channel of a session's source: the upstream URLs it is tried
+// at, which hold the login and are never logged.
+type Channel struct {
+	targets []*url.URL
+}
+
+// Key names the channel of a login across sessions: the same channel asked
+// for by two sessions has one key. It holds the login.
+func (c Channel) Key() string {
+	return c.targets[0].String()
+}
+
+// Redeem spends a relay grant the worker asked for itself, as an app's grant
+// is spent, and returns the session holding the source's login in memory.
+// The session has no token, so no request can reach it. A failure is a
+// *GrantError.
+func (r *Relay) Redeem(ctx context.Context, raw string) (*Session, error) {
+	if r.credentials == nil {
+		return nil, &GrantError{Code: "cloud_unavailable"}
+	}
+
+	claims, held, _, code := r.admit(ctx, raw, nil)
+	if code != "" {
+		return nil, &GrantError{Code: code}
+	}
+
+	return r.newSession(claims, held), nil
+}
+
+// Source is the source id of the session's grant.
+func (s *Session) Source() string {
+	return s.source
+}
+
+// Channel is the session's channel ref names: a stream id of an Xtream
+// source, the entry's address of an M3U one.
+func (s *Session) Channel(ref string) (Channel, error) {
+	switch s.credential.Kind {
+	case SourceXtream:
+		if !validStreamID(ref) {
+			return Channel{}, errors.New("the channel reference is no stream id")
+		}
+
+		return Channel{targets: xtreamLiveTargets(s, ref)}, nil
+	case SourceM3U:
+		entry, ok := fetchURL(ref)
+		if !ok {
+			return Channel{}, errors.New("the channel reference is not a stream address")
+		}
+
+		entry.Fragment = ""
+
+		return Channel{targets: []*url.URL{entry}}, nil
+	}
+
+	return Channel{}, errors.New("the source is of no known kind")
+}
+
+// Claim counts one connection of the session's login for channel until
+// release is called, ErrBusy when the login has none free.
+func (r *Relay) Claim(session *Session, channel Channel) (release func(), err error) {
+	hold, err := session.takeStream(channel.Key(), func() {})
+	if errors.Is(err, errLoginBusy) {
+		return nil, ErrBusy
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return hold.release, nil
+}
+
+// Dial opens channel under the rules of a live channel and returns its
+// MPEG-TS, an HLS upstream read through its segments. The stream ends with
+// ctx. A failure is a *DialError. The caller holds the login's connection
+// (Claim).
+func (r *Relay) Dial(ctx context.Context, session *Session, channel Channel) (io.ReadCloser, error) {
+	ch := newChannel(r.policy)
+	stopWatch := context.AfterFunc(ctx, func() { ch.cancel(errStopped) })
+
+	timer := time.AfterFunc(r.headerTimeout, func() { ch.cancel(errOpenTimeout) })
+	defer timer.Stop()
+
+	body, head, failure := fetchTargets(
+		WithLANHost(ch.ctx, session.base.Hostname()),
+		session,
+		ch,
+		channel.targets,
+		captureHeadBytes,
+	)
+	if failure != nil {
+		stopWatch()
+		ch.finish()
+
+		return nil, &DialError{Code: failure.code, Status: failure.upstream}
+	}
+
+	return &captured{
+		Reader: io.MultiReader(bytes.NewReader(head), body),
+		close: func() error {
+			stopWatch()
+			ch.cancel(errStopped)
+			err := body.Close()
+			ch.finish()
+
+			return err
+		},
+	}, nil
+}
+
+// captured is a channel's stream as Dial hands it out.
+type captured struct {
+	io.Reader
+	close func() error
+}
+
+func (c *captured) Close() error {
+	return c.close()
+}
