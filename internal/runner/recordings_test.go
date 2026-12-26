@@ -129,3 +129,29 @@ func writeFile(t *testing.T, path, content string) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 }
+
+func TestDeleteRecordingsIsAckedOnceTaken(t *testing.T) {
+	h := newHarness(t, t.TempDir())
+	h.cloud.batches = [][]map[string]any{
+		{
+			{"id": "c1", "type": "delete_recordings", "payload": map[string]any{
+				"ids": []string{"d4c1b7a2-93e5-4f06-8a1d-2c7b9e50f3a8"},
+			}},
+			{"id": "c2", "type": "delete_recordings", "payload": map[string]any{}},
+		},
+	}
+	stop := h.start()
+
+	h.cloud.waitFor(func(f *fakeCloud) bool { return len(f.acks) == 2 })
+
+	if err := stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	h.cloud.mu.Lock()
+	defer h.cloud.mu.Unlock()
+
+	if first, second := h.cloud.acks[0], h.cloud.acks[1]; first.status != "done" || second.status != "failed" {
+		t.Errorf("acks = %+v", h.cloud.acks)
+	}
+}

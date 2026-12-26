@@ -68,6 +68,7 @@ func (r *Recorder) Run(ctx context.Context, upstream *relay.Relay) {
 			slots.Go(func() { r.carryOut(ctx, upstream, id) })
 		}
 
+		r.deleteDue()
 		r.tidy()
 
 		select {
@@ -96,6 +97,10 @@ func (r *Recorder) due() []string {
 
 		switch item.Phase {
 		case state.PhaseScheduled:
+			if item.Delete {
+				continue
+			}
+
 			if !now.Before(item.EndsAt) {
 				// The worker did not run during the slot.
 				item.Phase, item.Failure, item.Report = state.PhaseFailed, "the slot was over", reportFailed

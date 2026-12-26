@@ -88,6 +88,9 @@ type Config struct {
 	Report func(ctx context.Context, id string, report cloud.RecordingReport) error
 	// Index scans the recordings folder and uploads it.
 	Index func(ctx context.Context) error
+	// Playing reports whether a finished file, named by its folder and
+	// path_hash, was served within idle; nil serves none.
+	Playing func(folderID, pathHash string, idle time.Duration) bool
 }
 
 // Recorder carries out the recordings schedule. It is safe for concurrent use.
@@ -101,6 +104,7 @@ type Recorder struct {
 	assemble func(ctx context.Context, list, out string) error
 	report   func(ctx context.Context, id string, report cloud.RecordingReport) error
 	index    func(ctx context.Context) error
+	playing  func(folderID, pathHash string, idle time.Duration) bool
 	// reportFirst and reportMax bound the wait before a failed report is sent
 	// again.
 	reportFirst time.Duration
@@ -140,6 +144,8 @@ type Recorder struct {
 	watching map[string]*viewers
 	// tidied are the recordings whose segments were removed.
 	tidied map[string]bool
+	// postponed is when a delete that failed is tried again.
+	postponed map[string]time.Time
 }
 
 // New builds a Recorder for config.
@@ -147,6 +153,8 @@ func New(config Config) *Recorder {
 	r := &Recorder{
 		report:      config.Report,
 		index:       config.Index,
+		playing:     config.Playing,
+		postponed:   map[string]time.Time{},
 		reportFirst: 5 * time.Second,
 		reportMax:   5 * time.Minute,
 
@@ -238,7 +246,7 @@ func (r *Recorder) SetSchedule(entries []Entry) error {
 
 		switch {
 		case !item.EndsAt.After(now):
-		case item.Phase == state.PhaseScheduled:
+		case item.Phase == state.PhaseScheduled && !item.Delete:
 			r.store.Remove(item.ID)
 		case item.Phase == state.PhaseRecording:
 			item.Cancelled = true

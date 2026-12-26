@@ -43,7 +43,10 @@ const (
 )
 
 // commandSetRecordings is protocol 5's.
-const commandSetRecordings = "set_recordings"
+const (
+	commandSetRecordings    = "set_recordings"
+	commandDeleteRecordings = "delete_recordings"
+)
 
 const (
 	cloudTimeout      = 60 * time.Second
@@ -566,6 +569,10 @@ func (r *Runner) openRecordings() error {
 		Grant:  r.client.RecordingGrant,
 		Report: r.client.ReportRecording,
 		Index:  r.indexRecordings,
+		// The server is replaced only while the recorder does not run.
+		Playing: func(folderID, pathHash string, idle time.Duration) bool {
+			return r.server.Playing(folderID, pathHash, idle)
+		},
 	})
 
 	return nil
@@ -1154,6 +1161,8 @@ func (r *Runner) apply(ctx context.Context, command cloud.Command) (cloud.AckSta
 		return r.revoke(command.Payload)
 	case commandSetRecordings:
 		return r.setRecordings(command.Payload)
+	case commandDeleteRecordings:
+		return r.deleteRecordings(command.Payload)
 	default:
 		return cloud.AckUnsupported, shortDetail(fmt.Errorf("unknown command type %q", command.Type)), nil
 	}
@@ -1294,6 +1303,24 @@ func (r *Runner) setRecordings(raw json.RawMessage) (cloud.AckStatus, string, er
 
 	if r.recordingsRoot == "" {
 		return cloud.AckFailed, "the worker has no recordings directory", nil
+	}
+
+	return cloud.AckDone, "", nil
+}
+
+// deleteRecordings hands the recorder what to delete. The ack says the ids
+// were taken; each is reported deleted once it is.
+func (r *Runner) deleteRecordings(raw json.RawMessage) (cloud.AckStatus, string, error) {
+	var payload struct {
+		IDs []string `json:"ids"`
+	}
+
+	if err := decodePayload(raw, &payload); err != nil || payload.IDs == nil {
+		return cloud.AckFailed, "invalid delete_recordings payload", nil
+	}
+
+	if err := r.recorder.Delete(payload.IDs); err != nil {
+		return cloud.AckFailed, shortDetail(err), nil
 	}
 
 	return cloud.AckDone, "", nil

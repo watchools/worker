@@ -238,6 +238,12 @@ func (s *Server) Relay() *relay.Relay {
 	return s.relay
 }
 
+// Playing reports whether a session is serving the file of folderID and
+// pathHash, or did within idle.
+func (s *Server) Playing(folderID, pathHash string, idle time.Duration) bool {
+	return s.sessions.playing(folderID, pathHash, s.now(), idle)
+}
+
 // RevokeAll ends every session (the cloud's revoke command without a jti),
 // killing the ffmpeg of each and dropping every relay credential.
 func (s *Server) RevokeAll() {

@@ -81,10 +81,10 @@ func (r *Recorder) finishEmpty(id string) {
 		return
 	}
 
-	if item.Cancelled && item.Failure == "" {
+	if item.Cancelled && item.Failure == "" && !item.Delete {
 		r.store.Remove(id)
 
-		if err := os.RemoveAll(r.workDir(id)); err != nil {
+		if err := r.removeWork(id); err != nil {
 			r.log.Printf("Recording %s: removing its directory: %v", id, err)
 		}
 	} else {
@@ -170,6 +170,8 @@ func (r *Recorder) assembleFile(ctx context.Context, id string, segments []relay
 	r.name(id, name)
 
 	if err := os.Rename(whole, target); err != nil {
+		r.name(id, "")
+
 		return fmt.Errorf("move the file into place: %w", err)
 	}
 
@@ -277,12 +279,10 @@ func (r *Recorder) tidyOne(id string, written int) {
 		return
 	}
 
-	if r.dir != "" {
-		if err := os.RemoveAll(r.workDir(id)); err != nil {
-			r.log.Printf("Recording %s: removing its segments: %v", id, err)
+	if err := r.removeWork(id); err != nil {
+		r.log.Printf("Recording %s: removing its segments: %v", id, err)
 
-			return
-		}
+		return
 	}
 
 	r.tidied[id] = true

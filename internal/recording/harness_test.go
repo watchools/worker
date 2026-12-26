@@ -274,6 +274,7 @@ type harness struct {
 	refused      int
 	reports      []cloud.RecordingReport
 	indexed      int
+	playing      bool
 
 	recorder *Recorder
 	stop     func()
@@ -354,6 +355,12 @@ func (h *harness) open() {
 		Start:  fakeSegmenter,
 		Report: h.report,
 		Index:  h.index,
+		Playing: func(folder, _ string, _ time.Duration) bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+
+			return h.playing && folder == folderID
+		},
 		Assemble: func(_ context.Context, list, out string) error {
 			return fakeAssembler(list, out)
 		},
@@ -565,6 +572,14 @@ func (h *harness) index(context.Context) error {
 	h.indexed++
 
 	return nil
+}
+
+// setPlaying opens or ends the playback of a finished file.
+func (h *harness) setPlaying(playing bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.playing = playing
 }
 
 // reported is the statuses the cloud took, in order.
