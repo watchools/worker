@@ -190,27 +190,18 @@ func (f *fakeProcess) Kill() {
 // fakeSegmenter cuts its stdin into segments of packetsPerSegment packets,
 // each one second long, listing them as ffmpeg does.
 func fakeSegmenter(args []string, stdin *os.File) (transcode.Process, error) {
-	// The recorder owns the descriptor it passed; the fake reads a copy of it,
-	// as a child process would.
-	fd, err := dupFile(stdin)
-	if err != nil {
-		return nil, err
-	}
-
-	_ = stdin.Close()
-
 	dir := filepath.Dir(args[len(args)-1])
-	process := &fakeProcess{done: make(chan struct{}), stdin: fd}
+	process := &fakeProcess{done: make(chan struct{}), stdin: stdin}
 
 	go func() {
 		defer close(process.done)
-		defer fd.Close()
+		defer stdin.Close()
 
 		list := "#EXTM3U\n"
 		chunk := make([]byte, 188*packetsPerSegment)
 
 		for i := 0; ; i++ {
-			n, err := io.ReadFull(fd, chunk)
+			n, err := io.ReadFull(stdin, chunk)
 			if n > 0 {
 				_ = os.WriteFile(filepath.Join(dir, strconv.Itoa(i)+".ts"), chunk[:n], 0o600)
 				list += "#EXTINF:1.000000,\n" + strconv.Itoa(i) + ".ts\n"
