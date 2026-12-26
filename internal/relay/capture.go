@@ -19,6 +19,9 @@ const captureHeadBytes = 64 << 10
 // ErrBusy is a login with no free connection.
 var ErrBusy = errors.New("relay: login at its connection limit")
 
+// ErrBadEntry is a playlist entry at an address the relay does not open.
+var ErrBadEntry = errors.New("relay: the playlist entry is not a stream address")
+
 // GrantError is a relay grant that opened nothing; Code is what an app would
 // have been answered.
 type GrantError struct {
@@ -95,7 +98,7 @@ func (r *Relay) Channel(ctx context.Context, session *Session, ref string) (Chan
 			return Channel{}, errors.New("the channel reference is no channel id")
 		}
 
-		address, err := r.lookUp(ctx, session, id)
+		address, whole, err := r.lookUp(ctx, session, id)
 		if err != nil {
 			return Channel{}, err
 		}
@@ -106,21 +109,28 @@ func (r *Relay) Channel(ctx context.Context, session *Session, ref string) (Chan
 
 		entry, ok := fetchURL(address)
 		if !ok {
-			return Channel{}, errors.New("the channel's entry is not a stream address")
+			return Channel{}, ErrBadEntry
 		}
 
 		entry.Fragment = ""
 
-		return Channel{targets: []*url.URL{entry}, key: entryKey(session.source, id)}, nil
+		return Channel{targets: []*url.URL{entry}, key: entryKey(session.source, whole, id)}, nil
 	}
 
 	return Channel{}, errors.New("the source is of no known kind")
 }
 
-// entryKey is the key of the entry id of an M3U source, the same however the
-// token in its address rotates.
-func entryKey(source string, id uint64) string {
-	return source + "\x00" + strconv.FormatUint(id, 10)
+// entryKey is the key of an entry of an M3U source, named by id: its own, the
+// same however the token in its address rotates, or with whole the hash of its
+// whole address. The two never match, since one entry's own id can be the
+// whole address of another.
+func entryKey(source string, whole bool, id uint64) string {
+	named := "own"
+	if whole {
+		named = "whole"
+	}
+
+	return source + "\x00" + named + "\x00" + strconv.FormatUint(id, 10)
 }
 
 // entryKeys are the keys a recording of the live entry at address may have:
@@ -135,8 +145,8 @@ func entryKeys(source string, address string) []string {
 	}
 
 	return []string{
-		entryKey(source, id),
-		entryKey(source, hash52(address)),
+		entryKey(source, false, id),
+		entryKey(source, true, hash52(address)),
 	}
 }
 

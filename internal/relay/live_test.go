@@ -1322,7 +1322,8 @@ func TestParseProbeReadsTheFirstVideoStream(t *testing.T) {
 		t.Fatalf("parseProbe: %v", err)
 	}
 
-	if facts.VideoCodec != "mpeg2video" || facts.Height != 1080 || facts.Width != 1920 || facts.FrameRate != 25 {
+	if facts.VideoCodec != "mpeg2video" || facts.Height != 1080 || facts.Width != 1920 || facts.FrameRate != 25 ||
+		!slices.Equal(facts.AudioCodecs, []string{"ac3"}) {
 		t.Fatalf("facts = %+v", facts)
 	}
 

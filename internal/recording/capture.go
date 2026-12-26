@@ -25,6 +25,10 @@ var (
 // errCut is a stream that ended while its slot had not.
 var errCut = errors.New("the stream was cut")
 
+// errTwin is a channel another recording holds, which ends the wait when its
+// slot does.
+var errTwin = errors.New("another recording of this channel is running")
+
 // permanent is a failure no retry can change.
 type permanent struct {
 	reason string
@@ -215,10 +219,16 @@ func (r *Recorder) record(ctx context.Context, upstream *relay.Relay, id string)
 			break
 		}
 
-		last = err.Error()
-		r.log.Printf("Recording %s: %s; trying again.", id, last)
+		// The wait for a twin is looked at often, so it starts as the other one
+		// ends, and said once.
+		twin := errors.Is(err, errTwin)
+		if !twin || last != err.Error() {
+			r.log.Printf("Recording %s: %v; trying again.", id, err)
+		}
 
-		if written > 0 {
+		last = err.Error()
+
+		if written > 0 || twin {
 			retry = r.retryFirst
 		}
 
@@ -339,7 +349,7 @@ func (r *Recorder) attempt(ctx context.Context, upstream *relay.Relay, id string
 		// Published before the claim, so a viewer of this channel who asks
 		// again from here on gets the recording and no upstream of its own.
 		if !r.publish(held.channel.Key(), id) {
-			return 0, errors.New("another recording of this channel is running")
+			return 0, errTwin
 		}
 
 		release, err := upstream.Claim(held.session, held.channel)
@@ -394,19 +404,25 @@ func (r *Recorder) redeem(ctx context.Context, upstream *relay.Relay, id string,
 	}
 
 	channel, err := upstream.Channel(ctx, session, ref)
-	// A list without the channel ends a recording that wrote nothing; one that
-	// lost it on the way is asked again, as a cut stream is.
-	if errors.Is(err, relay.ErrNoEntry) {
-		const missing = "the channel is not in the source's playlist"
+	// A list without a channel to open ends a recording that wrote nothing; one
+	// that lost it on the way is asked again, as a cut stream is.
+	var missing string
+
+	switch {
+	case errors.Is(err, relay.ErrNoEntry):
+		missing = "the channel is not in the source's playlist"
+	case errors.Is(err, relay.ErrBadEntry):
+		missing = "the channel's entry is not a stream address"
+	case err != nil:
+		return err
+	}
+
+	if missing != "" {
 		if len(r.segments(id)) == 0 {
 			return &permanent{reason: missing}
 		}
 
 		return errors.New(missing)
-	}
-
-	if err != nil {
-		return err
 	}
 
 	held.session, held.channel = session, channel

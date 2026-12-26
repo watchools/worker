@@ -241,3 +241,23 @@ func TestARecordingABrowserCannotPlayIsConvertedAsItIsServed(t *testing.T) {
 		t.Errorf("seg/0.ts = %d, converted with %q", status, args)
 	}
 }
+
+func TestASecondRecordingOfTheChannelStartsAsSoonAsTheFirstEnds(t *testing.T) {
+	h := newHarness(t)
+	now := time.Now()
+	first := entry(idOne, now, 1500*time.Millisecond)
+	second := entry(idTwo, now.Add(100*time.Millisecond), time.Hour)
+
+	if err := h.recorder.SetSchedule([]Entry{first, second}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A wait that grew would outlast the test.
+	h.recorder.retryMax = time.Hour
+	h.run()
+	h.eventually("the second one to grow", func() bool { return len(h.recorder.segments(idTwo)) > 0 })
+
+	if got := strings.Count(h.logs.String(), "another recording of this channel is running"); got != 1 {
+		t.Errorf("the wait was logged %d times", got)
+	}
+}

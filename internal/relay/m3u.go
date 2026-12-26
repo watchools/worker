@@ -106,10 +106,11 @@ func entryID(address string) (id uint64, live bool) {
 }
 
 // findEntry reads the M3U list and returns the address of the live entry id
-// names, "" when none. Entries of different addresses that would share an id
-// are each named by the hash of their whole address instead, so the whole
-// list is read before an id counts as found. Only two numbers are kept per id.
-func findEntry(list io.Reader, id uint64) (string, error) {
+// names, "" when none, whole set when id is the hash of that whole address.
+// Entries of different addresses that would share an id are each named so
+// instead, so the whole list is read before an id counts as found. Only two
+// numbers are kept per id.
+func findEntry(list io.Reader, id uint64) (address string, whole bool, err error) {
 	type first struct {
 		full   uint64
 		shared bool
@@ -154,11 +155,11 @@ func findEntry(list io.Reader, id uint64) (string, error) {
 			continue
 		}
 
-		whole := hash52(address)
+		full := hash52(address)
 
 		if known, ok := ids[own]; !ok {
-			ids[own] = first{full: whole}
-		} else if known.full != whole {
+			ids[own] = first{full: full}
+		} else if known.full != full {
 			ids[own] = first{full: known.full, shared: true}
 		}
 
@@ -166,36 +167,36 @@ func findEntry(list io.Reader, id uint64) (string, error) {
 			byID = address
 		}
 
-		if whole == id {
+		if full == id {
 			byWhole, wholeOf = address, own
 		}
 	}
 
 	if err := lines.Err(); err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	if known, ok := ids[id]; ok && !known.shared {
-		return byID, nil
+		return byID, false, nil
 	}
 
 	if byWhole != "" && ids[wholeOf].shared {
-		return byWhole, nil
+		return byWhole, true, nil
 	}
 
-	return "", nil
+	return "", false, nil
 }
 
 // lookUp reads the M3U list of session, as the playlist route fetches it, and
-// returns the address of the entry id names, "" when none. The address lives
-// in memory only, and no error carries it or the list's.
-func (r *Relay) lookUp(ctx context.Context, session *Session, id uint64) (string, error) {
+// returns the entry id names as findEntry does. The address lives in memory
+// only, and no error carries it or the list's.
+func (r *Relay) lookUp(ctx context.Context, session *Session, id uint64) (string, bool, error) {
 	ctx, cancel := context.WithCancelCause(WithLANHost(ctx, session.base.Hostname()))
 	defer cancel(nil)
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, session.base.String(), nil)
 	if err != nil {
-		return "", errors.New("the playlist could not be asked for")
+		return "", false, errors.New("the playlist could not be asked for")
 	}
 
 	if session.userAgent != "" {
@@ -210,12 +211,12 @@ func (r *Relay) lookUp(ctx context.Context, session *Session, id uint64) (string
 	if err != nil {
 		_, code := fetchError(ctx, err)
 
-		return "", fmt.Errorf("the playlist could not be read: %s", code)
+		return "", false, fmt.Errorf("the playlist could not be read: %s", code)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return "", fmt.Errorf("the playlist was answered %d", resp.StatusCode)
+		return "", false, fmt.Errorf("the playlist was answered %d", resp.StatusCode)
 	}
 
 	body := &idleReader{
@@ -228,14 +229,14 @@ func (r *Relay) lookUp(ctx context.Context, session *Session, id uint64) (string
 	// One byte past the cap tells a list over it from one of just that size.
 	capped := &io.LimitedReader{R: body, N: r.maxBytes + 1}
 
-	address, err := findEntry(capped, id)
+	address, whole, err := findEntry(capped, id)
 
 	switch {
 	case capped.N == 0:
-		return "", errors.New("the playlist is over the size the relay reads")
+		return "", false, errors.New("the playlist is over the size the relay reads")
 	case err != nil:
-		return "", errors.New("the playlist was cut")
+		return "", false, errors.New("the playlist was cut")
 	}
 
-	return address, nil
+	return address, whole, nil
 }

@@ -335,17 +335,23 @@ func (l *Live) recordedSegment(
 		return
 	}
 
+	release := func() {}
+
 	if convert.encodes && l.slots != nil {
-		release, ok := l.slots.TakeSlot()
+		taken, ok := l.slots.TakeSlot()
 		if !ok {
 			writeError(w, http.StatusServiceUnavailable, "busy")
 
 			return
 		}
-		defer release()
+
+		release = taken
 	}
 
+	// The slot is ffmpeg's alone: a player that stops reading must not keep it.
 	converted, err := l.convert(r.Context(), convert.args, segment)
+
+	release()
 
 	switch {
 	case r.Context().Err() != nil:

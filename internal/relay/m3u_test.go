@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -51,7 +52,7 @@ func TestEntryIDIsTheAppsIDOfALiveEntry(t *testing.T) {
 func find(t *testing.T, id uint64, lines ...string) string {
 	t.Helper()
 
-	address, err := findEntry(strings.NewReader(strings.Join(lines, "\r\n")), id)
+	address, _, err := findEntry(strings.NewReader(strings.Join(lines, "\r\n")), id)
 	if err != nil {
 		t.Fatalf("findEntry: %v", err)
 	}
@@ -108,6 +109,28 @@ func TestSharedIDsResolveByTheWholeAddress(t *testing.T) {
 	// An id of its own is not the whole address's.
 	if got := find(t, 3145936008960288, list[:2]...); got != "" {
 		t.Errorf("an unshared entry resolved by its whole address: %q", got)
+	}
+}
+
+func TestAChannelNamedByItsWholeAddressIsNotTheOneOfThatID(t *testing.T) {
+	// The query-less entry's whole address hashes to the id its sibling has of
+	// its own.
+	plain, sibling := "http://play.example.test/play.php", "http://play.example.test/play.php?id=1"
+	list := "#EXTINF:-1,Plain\n" + plain + "\n#EXTINF:-1,One\n" + sibling
+
+	address, whole, err := findEntry(strings.NewReader(list), 1722337044165062)
+	if err != nil || address != plain || !whole {
+		t.Fatalf("findEntry = %q, %v, %v", address, whole, err)
+	}
+
+	recorded := entryKey("source", whole, 1722337044165062)
+
+	if !slices.Contains(entryKeys("source", plain), recorded) {
+		t.Error("the recorded entry's viewer does not find it")
+	}
+
+	if slices.Contains(entryKeys("source", sibling), recorded) {
+		t.Error("another entry's viewer finds it")
 	}
 }
 

@@ -185,3 +185,15 @@ func TestAnAddressAsAChannelReferenceIsRefusedAndNeverWritten(t *testing.T) {
 
 	h.assertNoAddress()
 }
+
+func TestAnEntryTheRelayCanNeverOpenFailsARecordingWithNothing(t *testing.T) {
+	h := newM3UHarness(t)
+	h.provider.playlist("#EXTINF:-1,An Invented Channel\nrtmp://cdn.example.test/live/789\n")
+	h.recordM3U("789", time.Hour)
+	h.eventually("the failure", func() bool { return len(h.reported()) == 1 })
+
+	got := h.reported()[0]
+	if got.Status != "failed" || got.Error == nil || *got.Error != "the channel's entry is not a stream address" {
+		t.Errorf("report = %+v", got)
+	}
+}

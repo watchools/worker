@@ -209,7 +209,8 @@ duration}` and is absent for an ordinary live channel. `hls_url` serves an HLS `
 recording: `#EXT-X-PROGRAM-DATE-TIME` on the first segment and after each gap, `#EXT-X-DISCONTINUITY` at each gap,
 `#EXT-X-ENDLIST` once the recording ended. A recording is kept as the provider sends it. One that is H.264 with AAC
 sound is served as kept; any other is converted segment by segment as it is served, as an ordinary live channel would
-be (H.264 video, stereo AAC), over the same playlist, with that channel's 409 `no_encoder` and 503 `busy`. A viewer
+be (H.264 video, stereo AAC), over the same playlist, with that channel's 409 `no_encoder` and 503 `busy`. Video that
+is encoded this way, from an open-GOP source, can lose a few frames where two segments meet. A viewer
 who is watching when the slot ends keeps the segments for as long as they keep asking (30 minutes without a request
 frees them). `GET /v1/r/{token}/pass/live/{id}.ts` of a recorded channel streams the recording from its live edge,
 as kept.

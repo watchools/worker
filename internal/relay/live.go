@@ -1591,8 +1591,8 @@ func probeHead(ctx context.Context, head []byte) (scan.Facts, error) {
 	return parseProbe(out)
 }
 
-// parseProbe reads the first video stream of ffprobe's json; a head without
-// one is errNoVideo.
+// parseProbe reads the first video stream of ffprobe's json and the codec of
+// every audio stream; a head without video is errNoVideo.
 func parseProbe(raw []byte) (scan.Facts, error) {
 	var decoded struct {
 		Streams []probeStream `json:"streams"`
@@ -1600,6 +1600,14 @@ func parseProbe(raw []byte) (scan.Facts, error) {
 
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return scan.Facts{}, fmt.Errorf("relay: decode the live probe: %w", err)
+	}
+
+	var audio []string
+
+	for _, stream := range decoded.Streams {
+		if stream.CodecType == "audio" && stream.CodecName != "" {
+			audio = append(audio, stream.CodecName)
+		}
 	}
 
 	for _, stream := range decoded.Streams {
@@ -1613,11 +1621,12 @@ func parseProbe(raw []byte) (scan.Facts, error) {
 		}
 
 		return scan.Facts{
-			VideoCodec: stream.CodecName,
-			Width:      stream.Width,
-			Height:     stream.Height,
-			FrameRate:  rate,
-			VideoRange: scan.RangeSDR,
+			VideoCodec:  stream.CodecName,
+			AudioCodecs: audio,
+			Width:       stream.Width,
+			Height:      stream.Height,
+			FrameRate:   rate,
+			VideoRange:  scan.RangeSDR,
 		}, nil
 	}
 
