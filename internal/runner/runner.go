@@ -229,10 +229,11 @@ func New(config Config) *Runner {
 		status:  status,
 		stopped: make(chan struct{}),
 		lan: &lanHandler{
-			status: status,
-			local:  newLocalRule(config),
-			name:   config.Name,
-			roots:  config.Roots,
+			status:     status,
+			local:      newLocalRule(config),
+			name:       config.Name,
+			roots:      config.Roots,
+			recordings: config.RecordingsRoot,
 		},
 	}
 
@@ -1497,6 +1498,8 @@ type lanHandler struct {
 	local  localRule
 	name   string
 	roots  []string
+	// recordings is the recordings root as configured, "" while off.
+	recordings string
 }
 
 func (h *lanHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

@@ -318,6 +318,26 @@ func RecordArgs(outDir string) []string {
 	}
 }
 
+// AssembleArgs is the ffmpeg argv that joins the segments of a recording,
+// named in list in the concat demuxer's form, into one Matroska file without
+// encoding anything; the timestamps run on across every gap.
+func AssembleArgs(list, out string) []string {
+	return []string{
+		"-hide_banner",
+		"-nostdin",
+		"-loglevel", "error",
+		"-y",
+		"-protocol_whitelist", "file,pipe",
+		"-f", "concat",
+		"-safe", "1",
+		"-i", list,
+		"-map", "0",
+		"-c", "copy",
+		"-f", "matroska",
+		out,
+	}
+}
+
 // LiveArgs is the ffmpeg argv of a relayed live channel: it reads MPEG-TS
 // from its stdin (LiveInput), the only thing it may open, and writes an
 // EVENT playlist of LiveSegmentSeconds .ts segments into outDir, audio as

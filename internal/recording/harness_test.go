@@ -225,6 +225,29 @@ func writeList(dir, list string) {
 	_ = os.Rename(path+".tmp", path)
 }
 
+// fakeAssembler joins the listed segments byte for byte.
+func fakeAssembler(list, out string) error {
+	raw, err := os.ReadFile(list)
+	if err != nil {
+		return err
+	}
+
+	var whole []byte
+
+	for line := range strings.Lines(string(raw)) {
+		name := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(line), "file '"), "'")
+
+		segment, err := os.ReadFile(filepath.Join(filepath.Dir(list), name))
+		if err != nil {
+			return err
+		}
+
+		whole = append(whole, segment...)
+	}
+
+	return os.WriteFile(out, whole, 0o600)
+}
+
 // harness is a recorder on a real relay, between a fake cloud and a fake
 // provider.
 type harness struct {
@@ -322,6 +345,9 @@ func (h *harness) open() {
 		Logger: log.New(h.logs, "", 0),
 		Grant:  h.grant,
 		Start:  fakeSegmenter,
+		Assemble: func(_ context.Context, list, out string) error {
+			return fakeAssembler(list, out)
+		},
 	})
 	recorder.tick = 5 * time.Millisecond
 	recorder.diskEvery = 20 * time.Millisecond
@@ -519,6 +545,11 @@ func (h *harness) item() state.Recording {
 	}
 
 	return state.Recording{}
+}
+
+// keepSegments watches the recording, so its segments outlive the slot.
+func (h *harness) keepSegments() {
+	(&feed{recorder: h.recorder, id: idOne}).Watch()
 }
 
 func (h *harness) segments() int {

@@ -66,6 +66,8 @@ func (r *Recorder) Run(ctx context.Context, upstream *relay.Relay) {
 			slots.Go(func() { r.carryOut(ctx, upstream, id) })
 		}
 
+		r.tidy()
+
 		select {
 		case <-ctx.Done():
 			return

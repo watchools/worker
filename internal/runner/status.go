@@ -265,6 +265,9 @@ h1 { margin-bottom: 0.25rem; }
 {{- end}}
 </ul>
 {{- end}}
+{{- if .Recordings}}
+<p>Recordings go into <code>{{.Recordings}}</code>.</p>
+{{- end}}
 {{- else}}
 <p>Open this page on the worker's own network to see its pairing code and folders.</p>
 {{- end}}
@@ -281,6 +284,8 @@ type statusPage struct {
 	Local    bool
 	UserCode string
 	Roots    []string
+	// Recordings is the recordings directory, "" while recording is off.
+	Recordings string
 }
 
 // serveStatusPage answers GET /: the name, version and phase to anyone on the
@@ -298,6 +303,7 @@ func (h *lanHandler) serveStatusPage(w http.ResponseWriter, r *http.Request) {
 	if page.Local {
 		page.UserCode = userCode
 		page.Roots = h.roots
+		page.Recordings = h.recordings
 	}
 
 	w.Header().Set("Cache-Control", "no-store")

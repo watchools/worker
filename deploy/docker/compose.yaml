@@ -6,6 +6,8 @@
 #   WATCHOOLS_WORKER_ROOTS=/media/movies:/media/tvshows   (container paths, ":" separated)
 #   UPLOAD_DIR=/path/to/uploads   (host folder for uploads from the app; writable by uid 10001)
 #   WATCHOOLS_WORKER_UPLOAD_ROOT=/uploads   (turns uploads on; unset, they stay off)
+#   RECORDINGS_DIR=/path/to/recordings   (host folder for recordings; writable by uid 10001)
+#   WATCHOOLS_WORKER_RECORDINGS_ROOT=/recordings   (turns recording on; unset, it stays off)
 services:
   watchools-worker:
     image: ghcr.io/watchools/worker:latest
@@ -18,6 +20,8 @@ services:
       WATCHOOLS_WORKER_ROOTS: ${WATCHOOLS_WORKER_ROOTS:-/media}
       # Uploads from the app go to their own writable mount, never into /media.
       WATCHOOLS_WORKER_UPLOAD_ROOT: ${WATCHOOLS_WORKER_UPLOAD_ROOT:-}
+      # Recordings scheduled in the app go to their own writable mount too.
+      WATCHOOLS_WORKER_RECORDINGS_ROOT: ${WATCHOOLS_WORKER_RECORDINGS_ROOT:-}
       # Remote access needs nothing more once the cloud provisions a tunnel.
       # Without one, either run your own Cloudflare Tunnel (token plus its public
       # hostname) or name your own https reverse proxy (URL alone):
@@ -27,6 +31,7 @@ services:
       - state:/var/lib/watchools-worker
       - ${MEDIA_DIR:-./media}:/media:ro
       - ${UPLOAD_DIR:-./uploads}:/uploads:rw
+      - ${RECORDINGS_DIR:-./recordings}:/recordings:rw
     # Hardware transcoding (Intel QuickSync, VAAPI): hand the GPU to the container and
     # join the host's render group (`getent group render | cut -d: -f3`).
     # devices:

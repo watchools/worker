@@ -12,6 +12,7 @@ import (
 func TestASlotIsRecordedIntoSegmentsOverOneUpstream(t *testing.T) {
 	h := newHarness(t)
 	h.schedule(600 * time.Millisecond)
+	h.keepSegments()
 	h.run()
 
 	h.eventually("the slot to be done", func() bool { return h.item().Phase == state.PhaseDone })
@@ -27,6 +28,7 @@ func TestASlotIsRecordedIntoSegmentsOverOneUpstream(t *testing.T) {
 func TestACutStreamIsReopenedAndTheGapMarked(t *testing.T) {
 	h := newHarness(t)
 	h.schedule(1200 * time.Millisecond)
+	h.keepSegments()
 	h.run()
 
 	h.eventually("the first segments", func() bool { return h.segments() > 1 })
@@ -100,8 +102,8 @@ func TestAFullDiskStopsTheRecordingAndKeepsWhatItHas(t *testing.T) {
 
 	h.eventually("the failure", func() bool { return h.item().Phase == state.PhaseFailed })
 
-	if got := h.item(); got.Failure != errDiskFull.Error() || h.segments() == 0 {
-		t.Errorf("failure = %q, segments = %d", got.Failure, h.segments())
+	if got := h.item(); got.Failure != errDiskFull.Error() || got.File == "" || got.Size == 0 {
+		t.Errorf("failure = %q, file = %q of %d bytes", got.Failure, got.File, got.Size)
 	}
 
 	h.eventually("the upstream to close", func() bool {
@@ -126,6 +128,7 @@ func TestARestartInsideASlotGoesOnWithTheSameRecording(t *testing.T) {
 	}
 
 	h.open()
+	h.keepSegments()
 	h.run()
 	h.eventually("the slot to be done", func() bool { return h.item().Phase == state.PhaseDone })
 
@@ -137,6 +140,7 @@ func TestARestartInsideASlotGoesOnWithTheSameRecording(t *testing.T) {
 func TestAScheduleReplacedWhileOneRunsStopsItAndKeepsItsSegments(t *testing.T) {
 	h := newHarness(t)
 	h.schedule(time.Hour)
+	h.keepSegments()
 	h.run()
 
 	h.eventually("the first segments", func() bool { return h.segments() > 1 })

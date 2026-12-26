@@ -80,6 +80,9 @@ type Config struct {
 	// Start runs the ffmpeg that cuts a stream into segments; nil runs the one
 	// on PATH.
 	Start relay.LiveStarter
+	// Assemble joins the segments named in list into out; nil runs the ffmpeg
+	// on PATH.
+	Assemble func(ctx context.Context, list, out string) error
 }
 
 // Recorder carries out the recordings schedule. It is safe for concurrent use.
@@ -88,8 +91,9 @@ type Recorder struct {
 	now func() time.Time
 	log *log.Logger
 
-	grant func(ctx context.Context, id string) (string, error)
-	start relay.LiveStarter
+	grant    func(ctx context.Context, id string) (string, error)
+	start    relay.LiveStarter
+	assemble func(ctx context.Context, list, out string) error
 	// findFFmpeg is nil when the caller runs its own.
 	findFFmpeg func() error
 	free       func(path string) (uint64, error)
@@ -123,6 +127,8 @@ type Recorder struct {
 	claims map[string]string
 	// watching maps a recording to its viewers.
 	watching map[string]*viewers
+	// tidied are the recordings whose segments were removed.
+	tidied map[string]bool
 }
 
 // New builds a Recorder for config.
@@ -148,6 +154,12 @@ func New(config Config) *Recorder {
 		watchIdle:  watchIdle,
 		claims:     map[string]string{},
 		watching:   map[string]*viewers{},
+		tidied:     map[string]bool{},
+		assemble:   config.Assemble,
+	}
+
+	if r.assemble == nil {
+		r.assemble = runAssembler
 	}
 
 	if r.start == nil {
