@@ -338,3 +338,26 @@ func grantFor(h *harness, source string) grant.Claims {
 
 	return claims
 }
+
+func TestAClaimTakesTheConnectionBackFromAViewerWhoseHandlerIsStuck(t *testing.T) {
+	limits := newLoginLimits()
+	session := func() *Session {
+		return &Session{limits: limits, loginKey: "panel.test\x00viewer", maxConnections: 1}
+	}
+	channel := Channel{key: "http://panel.test/live/1.ts"}
+
+	// The viewer's handler never comes back to release what it holds, as one
+	// writing to a player that stopped reading.
+	viewer := session()
+	if _, err := viewer.takeStream([]string{channel.Key()}, func() {}); err != nil {
+		t.Fatalf("takeStream: %v", err)
+	}
+
+	relay := &Relay{byToken: map[string]*Session{"viewer": viewer}}
+
+	release, err := relay.Claim(session(), channel)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	defer release()
+}

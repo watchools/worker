@@ -24,6 +24,7 @@ import (
 	"github.com/watchools/worker/internal/capability"
 	"github.com/watchools/worker/internal/cloud"
 	"github.com/watchools/worker/internal/grant"
+	"github.com/watchools/worker/internal/recording"
 	"github.com/watchools/worker/internal/relay"
 	"github.com/watchools/worker/internal/scan"
 	"github.com/watchools/worker/internal/serve"
@@ -41,6 +42,12 @@ const (
 	commandRevoke     = "revoke"
 )
 
+// commandSetRecordings is protocol 5's.
+const (
+	commandSetRecordings    = "set_recordings"
+	commandDeleteRecordings = "delete_recordings"
+)
+
 const (
 	cloudTimeout      = 60 * time.Second
 	readHeaderTimeout = 10 * time.Second
@@ -56,6 +63,9 @@ type Config struct {
 	// Roots are the directories a set_folders path must live under.
 	Roots    []string
 	StateDir string
+	// RecordingsRoot is the directory recordings are written into, one of
+	// Roots; empty records nothing.
+	RecordingsRoot string
 	// Listen is the LAN listen address, e.g. :8737.
 	Listen string
 	// Advertise, when set, is the one host:port reported to the cloud.
@@ -158,6 +168,14 @@ type Runner struct {
 	uploadRoot string
 	uploadDue  atomic.Bool
 
+	// recorder carries out the recordings schedule; it outlives pairings, as
+	// its files do. recordingsRoot is the recordings root resolved.
+	// recordingsDue is set when the cloud named the recordings folder and
+	// taken by the poll loop, which scans it.
+	recorder       *recording.Recorder
+	recordingsRoot string
+	recordingsDue  atomic.Bool
+
 	// treeHash is the hash of the tree this pairing last uploaded, written
 	// by the one tree goroutine; treeOff turns uploads off for the process
 	// once the cloud lacks the route; treeWalking is set while a walk, even
@@ -214,10 +232,11 @@ func New(config Config) *Runner {
 		status:  status,
 		stopped: make(chan struct{}),
 		lan: &lanHandler{
-			status: status,
-			local:  newLocalRule(config),
-			name:   config.Name,
-			roots:  config.Roots,
+			status:     status,
+			local:      newLocalRule(config),
+			name:       config.Name,
+			roots:      config.Roots,
+			recordings: config.RecordingsRoot,
 		},
 	}
 
@@ -270,6 +289,10 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	if err := r.openUploads(); err != nil {
+		return err
+	}
+
+	if err := r.openRecordings(); err != nil {
 		return err
 	}
 
@@ -350,6 +373,16 @@ func (r *Runner) runSession(ctx context.Context) error {
 	}
 
 	r.activate()
+
+	// The schedule runs beside the poll loop and on its own clock, so an
+	// unreachable cloud does not stop a slot from starting. Its streams close
+	// before the server they belong to does.
+	var recordings sync.WaitGroup
+	defer recordings.Wait()
+	defer cancel()
+
+	upstream := r.server.Relay()
+	recordings.Go(func() { r.recorder.Run(session, upstream) })
 
 	return r.poll(session)
 }
@@ -510,6 +543,68 @@ func (r *Runner) openUploads() error {
 	return nil
 }
 
+// openRecordings loads the recorder's memory and resolves the recordings
+// root when the owner set one.
+func (r *Runner) openRecordings() error {
+	store, err := state.LoadRecordings(r.config.StateDir)
+	if err != nil {
+		return err
+	}
+
+	if r.config.RecordingsRoot != "" {
+		resolved, err := filepath.EvalSymlinks(r.config.RecordingsRoot)
+		if err != nil {
+			return fmt.Errorf("recordings root: %w", err)
+		}
+
+		r.recordingsRoot = resolved
+		r.log.Printf("Recording into %s", resolved)
+	}
+
+	r.recorder = recording.New(recording.Config{
+		Dir:    r.recordingsRoot,
+		Store:  store,
+		Now:    r.trust.now,
+		Logger: r.log,
+		Grant:  r.client.RecordingGrant,
+		Report: r.client.ReportRecording,
+		Index:  r.indexRecordings,
+		// The server is replaced only while the recorder does not run.
+		Playing: func(folderID, pathHash string, idle time.Duration) bool {
+			return r.server.Playing(folderID, pathHash, idle)
+		},
+	})
+
+	return nil
+}
+
+// indexRecordings scans the recordings folder and uploads it.
+func (r *Runner) indexRecordings(ctx context.Context) error {
+	r.scanMu.Lock()
+	defer r.scanMu.Unlock()
+
+	folder, ok := r.recorder.Folder()
+	if !ok {
+		return errors.New("the cloud has not named the recordings folder yet")
+	}
+
+	return r.scanFolder(ctx, folder, scanCommanded)
+}
+
+// folderList is what the worker indexes: the folders the cloud assigned and
+// its own recordings folder, which no set_folders removes. The caller holds
+// scanMu.
+func (r *Runner) folderList() []state.Folder {
+	folders := slices.Clone(r.state.Folders)
+
+	own, ok := r.recorder.Folder()
+	if ok && !slices.ContainsFunc(folders, func(f state.Folder) bool { return f.ID == own.ID }) {
+		folders = append(folders, own)
+	}
+
+	return folders
+}
+
 func (r *Runner) load() error {
 	loaded, err := state.Load(r.config.StateDir)
 	if err != nil {
@@ -666,11 +761,12 @@ func (r *Runner) activate() {
 	})
 
 	live := relay.NewLive(relay.LiveConfig{
-		Policy:    relay.Policy{AllowLAN: r.config.RelayAllowLAN},
-		CacheRoot: cacheRoot(r.config.StateDir),
-		Encoders:  r.capability.Encoders,
-		Slots:     transcodes,
-		Logger:    r.log,
+		Policy:     relay.Policy{AllowLAN: r.config.RelayAllowLAN},
+		CacheRoot:  cacheRoot(r.config.StateDir),
+		Encoders:   r.capability.Encoders,
+		Slots:      transcodes,
+		Logger:     r.log,
+		Recordings: r.recorder,
 	})
 
 	r.server = serve.New(serve.Config{
@@ -684,6 +780,7 @@ func (r *Runner) activate() {
 		Transcodes:    transcodes,
 		RelayAllowLAN: r.config.RelayAllowLAN,
 		Live:          live,
+		Recordings:    r.recorder,
 		RelayCredentials: func(ctx context.Context, raw string) (relay.CloudCredential, error) {
 			answer, maxConnections, err := r.client.RelayCredentials(ctx, raw)
 			if err != nil {
@@ -748,6 +845,12 @@ func (r *Runner) forgetPairing() error {
 	r.trust.set(nil, 0)
 	r.syncRemote("", "")
 	r.folders.Store(0)
+
+	if r.recorder != nil {
+		if err := r.recorder.Forget(); err != nil {
+			return err
+		}
+	}
 
 	return r.state.Wipe()
 }
@@ -852,12 +955,17 @@ func (r *Runner) poll(ctx context.Context) error {
 	treeDue := true
 
 	for {
-		response, err := r.client.Poll(ctx, cloud.PollRequest{
+		request := cloud.PollRequest{
 			Endpoints:  r.endpoints(),
 			Capability: &r.capability,
 			ListenPort: r.port,
 			Uploads:    r.uploads != nil,
-		})
+		}
+		if dir, ok := r.recorder.Directory(); ok {
+			request.Recordings = &cloud.RecordingsDirectory{Path: dir}
+		}
+
+		response, err := r.client.Poll(ctx, request)
 		if err != nil {
 			if fatal(ctx, err) || errors.Is(err, cloud.ErrProtocol) {
 				return err
@@ -876,6 +984,7 @@ func (r *Runner) poll(ctx context.Context) error {
 		r.applyRemoteAccess(response.RemoteAccess)
 		r.syncRemote(r.pickRemote(response.Tunnel))
 		r.webOrigins.Store(&response.WebOrigins)
+		r.applyRecordingsFolder(response.RecordingsFolderID)
 
 		if err := r.runCommands(ctx, response.Commands); err != nil {
 			return err
@@ -891,9 +1000,15 @@ func (r *Runner) poll(ctx context.Context) error {
 			treeDue = true
 		}
 
-		// A finished upload waits for a running rescan rather than racing it.
+		// A finished upload waits for a running rescan rather than racing it,
+		// and so does a newly named recordings folder.
 		if rescanDone == nil && r.uploadDue.Swap(false) {
-			rescanDone = r.startUploadRescan(rescanCtx)
+			rescanDone = r.startRootRescan(rescanCtx, r.uploadRoot,
+				"An upload finished; add the uploads folder in the app to see it in the library.")
+		}
+
+		if rescanDone == nil && r.recordingsDue.Swap(false) {
+			rescanDone = r.startRootRescan(rescanCtx, r.recordingsRoot, "")
 		}
 
 		if r.config.RescanInterval > 0 && rescanDone == nil && !time.Now().Before(nextRescan) {
@@ -932,11 +1047,12 @@ func (r *Runner) startRescan(ctx context.Context) chan struct{} {
 	return done
 }
 
-// startUploadRescan rescans the folders at the uploads root on its own
-// goroutine, as a scan command of each would, and returns the channel it
-// closes when done. A finished upload reaches the library only through such a
-// folder, which the owner adds in the app from the uploads root in the tree.
-func (r *Runner) startUploadRescan(ctx context.Context) chan struct{} {
+// startRootRescan rescans the folders at root on its own goroutine, as a
+// scan command of each would, and returns the channel it closes when done.
+// With no such folder it logs none, unless none is empty. A finished upload
+// reaches the library only through such a folder, which the owner adds in the
+// app from the uploads root in the tree.
+func (r *Runner) startRootRescan(ctx context.Context, root, none string) chan struct{} {
 	done := make(chan struct{})
 
 	go func() {
@@ -945,22 +1061,37 @@ func (r *Runner) startUploadRescan(ctx context.Context) chan struct{} {
 		r.scanMu.Lock()
 		defer r.scanMu.Unlock()
 
-		folders := slices.DeleteFunc(slices.Clone(r.state.Folders), func(folder state.Folder) bool {
-			return folder.Path != r.uploadRoot
+		folders := slices.DeleteFunc(r.folderList(), func(folder state.Folder) bool {
+			return folder.Path != root
 		})
 
 		if len(folders) == 0 {
-			r.log.Print("An upload finished; add the uploads folder in the app to see it in the library.")
+			if none != "" {
+				r.log.Print(none)
+			}
 
 			return
 		}
 
 		if err := r.scanFolders(ctx, folders, scanCommanded); err != nil && ctx.Err() == nil {
-			r.log.Printf("Uploads rescan: %v", err)
+			r.log.Printf("Rescan of %s: %v", root, err)
 		}
 	}()
 
 	return done
+}
+
+// applyRecordingsFolder takes the folder id a poll answer names for the
+// recordings directory; a new one is indexed.
+func (r *Runner) applyRecordingsFolder(id string) {
+	_, changed, err := r.recorder.SetFolder(id)
+	if err != nil {
+		r.log.Printf("Saving the recordings folder: %v", err)
+	}
+
+	if changed {
+		r.recordingsDue.Store(true)
+	}
 }
 
 // scans reports whether command makes the worker scan.
@@ -1028,6 +1159,10 @@ func (r *Runner) apply(ctx context.Context, command cloud.Command) (cloud.AckSta
 		return r.scanCommand(ctx, command.Payload)
 	case commandRevoke:
 		return r.revoke(command.Payload)
+	case commandSetRecordings:
+		return r.setRecordings(command.Payload)
+	case commandDeleteRecordings:
+		return r.deleteRecordings(command.Payload)
 	default:
 		return cloud.AckUnsupported, shortDetail(fmt.Errorf("unknown command type %q", command.Type)), nil
 	}
@@ -1063,9 +1198,12 @@ func (r *Runner) setFolders(ctx context.Context, raw json.RawMessage) (cloud.Ack
 		kept = append(kept, state.Folder{ID: folder.ID, Path: resolved})
 	}
 
-	// 2. A dropped folder stops being servable at once.
+	// 2. A dropped folder stops being servable at once; the recordings folder
+	// is the worker's own and stays.
+	own, _ := r.recorder.Folder()
+
 	for _, folder := range r.state.Folders {
-		if !slices.ContainsFunc(kept, func(k state.Folder) bool { return k.ID == folder.ID }) {
+		if folder.ID != own.ID && !slices.ContainsFunc(kept, func(k state.Folder) bool { return k.ID == folder.ID }) {
 			r.forget(folder.ID)
 		}
 	}
@@ -1106,7 +1244,7 @@ func (r *Runner) scanCommand(ctx context.Context, raw json.RawMessage) (cloud.Ac
 	r.scanMu.Lock()
 	defer r.scanMu.Unlock()
 
-	folders := r.state.Folders
+	folders := r.folderList()
 	if payload.FolderID != "" {
 		index := slices.IndexFunc(folders, func(f state.Folder) bool { return f.ID == payload.FolderID })
 		if index < 0 {
@@ -1146,6 +1284,48 @@ func (r *Runner) revoke(raw json.RawMessage) (cloud.AckStatus, string, error) {
 	return cloud.AckDone, "", nil
 }
 
+// setRecordings replaces the recordings schedule. An entry that cannot be
+// carried out fails the ack but does not stop the others, and a worker with
+// no recordings directory keeps the schedule and says so.
+func (r *Runner) setRecordings(raw json.RawMessage) (cloud.AckStatus, string, error) {
+	var payload struct {
+		Recordings []recording.Entry `json:"recordings"`
+	}
+
+	// A set without its list is not an empty set, which would cancel all.
+	if err := decodePayload(raw, &payload); err != nil || payload.Recordings == nil {
+		return cloud.AckFailed, "invalid set_recordings payload", nil
+	}
+
+	if err := r.recorder.SetSchedule(payload.Recordings); err != nil {
+		return cloud.AckFailed, shortDetail(err), nil
+	}
+
+	if r.recordingsRoot == "" {
+		return cloud.AckFailed, "the worker has no recordings directory", nil
+	}
+
+	return cloud.AckDone, "", nil
+}
+
+// deleteRecordings hands the recorder what to delete. The ack says the ids
+// were taken; each is reported deleted once it is.
+func (r *Runner) deleteRecordings(raw json.RawMessage) (cloud.AckStatus, string, error) {
+	var payload struct {
+		IDs []string `json:"ids"`
+	}
+
+	if err := decodePayload(raw, &payload); err != nil || payload.IDs == nil {
+		return cloud.AckFailed, "invalid delete_recordings payload", nil
+	}
+
+	if err := r.recorder.Delete(payload.IDs); err != nil {
+		return cloud.AckFailed, shortDetail(err), nil
+	}
+
+	return cloud.AckDone, "", nil
+}
+
 // scanMode says who asked for a scan, which decides what an empty result
 // means.
 type scanMode int
@@ -1165,7 +1345,7 @@ func (r *Runner) scanAll(ctx context.Context, mode scanMode) error {
 	r.scanMu.Lock()
 	defer r.scanMu.Unlock()
 
-	return r.scanFolders(ctx, r.state.Folders, mode)
+	return r.scanFolders(ctx, r.folderList(), mode)
 }
 
 // scanFolders scans each folder and joins the failures. It stops at the
@@ -1360,6 +1540,8 @@ type lanHandler struct {
 	local  localRule
 	name   string
 	roots  []string
+	// recordings is the recordings root as configured, "" while off.
+	recordings string
 }
 
 func (h *lanHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

@@ -397,13 +397,13 @@ func TestNamesAreSanitisedIntoOneBaseNameInsideTheRoot(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(strconv.Quote(test.name), func(t *testing.T) {
-			got := sanitiseName(test.name)
+			got := SanitiseName(test.name)
 			if got != test.want {
-				t.Errorf("sanitiseName(%q) = %q, want %q", test.name, got, test.want)
+				t.Errorf("SanitiseName(%q) = %q, want %q", test.name, got, test.want)
 			}
 
 			if len(got) > maxNameBytes {
-				t.Errorf("sanitiseName(%q) is %d bytes", test.name, len(got))
+				t.Errorf("SanitiseName(%q) is %d bytes", test.name, len(got))
 			}
 		})
 	}

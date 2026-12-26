@@ -159,6 +159,9 @@ type fakeCloud struct {
 	remoteAccess *bool
 	// webOrigins, when set, is the web_origins every poll answer carries.
 	webOrigins []string
+	// recordingsFolder, when set, answers every poll that announces a
+	// recordings directory.
+	recordingsFolder string
 	// trees records each PUT /tree body; treeStatus answers it (0 is 204).
 	trees      []map[string]any
 	treeStatus int
@@ -319,6 +322,10 @@ func (f *fakeCloud) poll(w http.ResponseWriter, r *http.Request, body map[string
 
 	if f.remoteAccess != nil {
 		answer["remote_access"] = *f.remoteAccess
+	}
+
+	if _, announced := body["recordings"]; announced && f.recordingsFolder != "" {
+		answer["recordings_folder_id"] = f.recordingsFolder
 	}
 
 	if f.webOrigins != nil {
@@ -1411,6 +1418,11 @@ func (h *harness) directRunner(folders ...state.Folder) *Runner {
 		Roots:   h.config.Roots,
 		Folders: folders,
 	}
+
+	if err := r.openRecordings(); err != nil {
+		h.t.Fatalf("openRecordings: %v", err)
+	}
+
 	r.activate()
 
 	return r

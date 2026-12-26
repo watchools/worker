@@ -85,6 +85,9 @@ type Config struct {
 	RelayAllowLAN bool
 	// Live serves the relay's live channels; nil answers their routes 501.
 	Live relay.LiveHandler
+	// Recordings are the channels the relay serves from disk; nil records
+	// none.
+	Recordings relay.Recordings
 	// RelayCredentials trades a relay grant posted alone (protocol 4) for its
 	// source's login at the cloud; nil refuses such a session open.
 	RelayCredentials relay.CredentialSource
@@ -181,6 +184,7 @@ func New(config Config) *Server {
 		Logger:      config.Logger,
 		Base:        s.sessionBase,
 		Live:        config.Live,
+		Recordings:  config.Recordings,
 		Credentials: config.RelayCredentials,
 	})
 	s.relay.Mount(s.mux)
@@ -226,6 +230,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mux.ServeHTTP(writer, r)
+}
+
+// Relay is the server's relay, which the recorder opens its channels on so
+// they count against the same logins.
+func (s *Server) Relay() *relay.Relay {
+	return s.relay
+}
+
+// Playing reports whether a session is serving the file of folderID and
+// pathHash, or did within idle.
+func (s *Server) Playing(folderID, pathHash string, idle time.Duration) bool {
+	return s.sessions.playing(folderID, pathHash, s.now(), idle)
 }
 
 // RevokeAll ends every session (the cloud's revoke command without a jti),

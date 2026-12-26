@@ -68,6 +68,10 @@ const (
 
 	// uploadRootEnv is the default of --upload-root; unset, uploads are off.
 	uploadRootEnv = "WATCHOOLS_WORKER_UPLOAD_ROOT"
+
+	// recordingsRootEnv is the default of --recordings-root; unset, nothing
+	// is recorded.
+	recordingsRootEnv = "WATCHOOLS_WORKER_RECORDINGS_ROOT"
 )
 
 const usage = `usage: watchools-worker <command> [flags]
@@ -118,6 +122,10 @@ run flags:
   --upload-root <dir> take uploads from the app into this directory, which must not
                       be or hold a media root (default $` + uploadRootEnv + `, else
                       off); it is offered in the app's folder tree beside the roots
+  --recordings-root <dir>
+                      record the channels scheduled in the app into this directory,
+                      which must not be or hold a media or uploads root (default
+                      $` + recordingsRootEnv + `, else off); needs ffmpeg
   --admin <path>      admin socket for status, pair and unpair (default
                       $RUNTIME_DIRECTORY/admin.sock, else <state>/admin.sock;
                       \\.\pipe\watchools-worker on Windows)
@@ -208,6 +216,11 @@ func runServe(args []string, stderr io.Writer) int {
 		os.Getenv(uploadRootEnv),
 		"directory app uploads are written into; empty is off",
 	)
+	recordingsRoot := flags.String(
+		"recordings-root",
+		os.Getenv(recordingsRootEnv),
+		"directory recordings are written into; empty is off",
+	)
 
 	if code, done := parse(flags, args); done {
 		return code
@@ -231,7 +244,7 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 
 	if *uploadRoot != "" {
-		if err := checkUploadRoot(*uploadRoot, roots); err != nil {
+		if err := checkWriteRoot(*uploadRoot, roots); err != nil {
 			fmt.Fprintf(stderr, "--upload-root: %v\n", err)
 
 			return exitUsage
@@ -239,6 +252,17 @@ func runServe(args []string, stderr io.Writer) int {
 
 		// The app adds the uploads root as a folder like any root.
 		roots = append(roots, *uploadRoot)
+	}
+
+	if *recordingsRoot != "" {
+		if err := checkWriteRoot(*recordingsRoot, roots); err != nil {
+			fmt.Fprintf(stderr, "--recordings-root: %v\n", err)
+
+			return exitUsage
+		}
+
+		// Finished recordings are indexed like the files of any root.
+		roots = append(roots, *recordingsRoot)
 	}
 
 	remoteHost, err := parseRemoteURL(*remoteURL)
@@ -276,6 +300,7 @@ func runServe(args []string, stderr io.Writer) int {
 			RelayAllowLAN:  *relayAllowLAN,
 			CORSOrigins:    listEnv(corsOriginsEnv),
 			UploadRoot:     *uploadRoot,
+			RecordingsRoot: *recordingsRoot,
 			Prober:         scan.NewFFProbe(),
 			Logger:         logger,
 		}).Run(ctx)
@@ -387,16 +412,16 @@ func parseRemoteURL(raw string) (string, error) {
 	return parsed.Host, nil
 }
 
-// checkUploadRoot refuses an uploads root that is not an absolute directory,
-// or that is, lies below or holds a media root: the worker writes there, and
-// no media root may become writable. Both sides are compared as configured
-// and as resolved, so a link cannot hide an overlap.
-func checkUploadRoot(uploadRoot string, roots []string) error {
-	if !filepath.IsAbs(uploadRoot) {
+// checkWriteRoot refuses a directory the worker is to write into (uploads,
+// recordings) that is not an absolute directory, or that is, lies below or
+// holds one of roots: no media root may become writable. Both sides are
+// compared as configured and as resolved, so a link cannot hide an overlap.
+func checkWriteRoot(dir string, roots []string) error {
+	if !filepath.IsAbs(dir) {
 		return errors.New("must be an absolute path")
 	}
 
-	resolved, err := filepath.EvalSymlinks(uploadRoot)
+	resolved, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return fmt.Errorf("cannot be resolved: %w", err)
 	}
@@ -405,8 +430,8 @@ func checkUploadRoot(uploadRoot string, roots []string) error {
 		return errors.New("must be an existing directory")
 	}
 
-	uploadForms := []string{
-		filepath.Clean(uploadRoot),
+	dirForms := []string{
+		filepath.Clean(dir),
 		resolved,
 	}
 
@@ -419,10 +444,10 @@ func checkUploadRoot(uploadRoot string, roots []string) error {
 			rootForms = append(rootForms, target)
 		}
 
-		for _, upload := range uploadForms {
+		for _, written := range dirForms {
 			for _, media := range rootForms {
-				if within(upload, media) || within(media, upload) {
-					return fmt.Errorf("overlaps the media root %s", root)
+				if within(written, media) || within(media, written) {
+					return fmt.Errorf("overlaps the root %s", root)
 				}
 			}
 		}

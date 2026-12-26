@@ -48,6 +48,9 @@ type Settings struct {
 	// UploadRoot is the absolute directory app uploads are written into, the
 	// one path the service may write besides its own; empty is uploads off.
 	UploadRoot string
+	// RecordingsRoot is the absolute directory recordings are written into,
+	// writable like UploadRoot; empty records nothing.
+	RecordingsRoot string
 }
 
 // Status is the installed service as its manager sees it.
@@ -419,6 +422,10 @@ func settle(
 
 		if settings.UploadRoot == "" {
 			settings.UploadRoot = installed.UploadRoot
+		}
+
+		if settings.RecordingsRoot == "" {
+			settings.RecordingsRoot = installed.RecordingsRoot
 		}
 	}
 
@@ -1153,6 +1160,10 @@ func (s *systemd) paths(settings Settings, warnMissing bool, log io.Writer) (Set
 
 	if err := checkLinuxRoot(settings.UploadRoot); err != nil {
 		return Settings{}, fmt.Errorf("upload root: %w", err)
+	}
+
+	if err := checkLinuxRoot(settings.RecordingsRoot); err != nil {
+		return Settings{}, fmt.Errorf("recordings root: %w", err)
 	}
 
 	settings.Roots = roots

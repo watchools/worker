@@ -158,7 +158,7 @@ func Open(config StoreConfig) (*Store, error) {
 	}
 
 	if s.free == nil {
-		s.free = freeSpace
+		s.free = FreeSpace
 	}
 
 	root, err := os.OpenRoot(s.path)
@@ -282,7 +282,7 @@ func (s *Store) create(name string, size int64) (string, string, error) {
 	s.sessions[id] = record{
 		ID:        id,
 		TokenHash: hashToken(token),
-		Name:      sanitiseName(name),
+		Name:      SanitiseName(name),
 		Size:      size,
 		Expires:   s.now().Add(SessionLifetime).Unix(),
 	}
@@ -642,14 +642,14 @@ func randomText(n int, encode func([]byte) string) string {
 	return encode(raw)
 }
 
-// sanitiseName turns a requested file name into one base name safe on every
+// SanitiseName turns a requested file name into one base name safe on every
 // file system the worker runs on: invalid UTF-8, control characters, path
 // separators and the characters Windows refuses become "_"; leading dots
 // (which would hide the file from the scanner) and trailing dots and spaces
 // (which Windows drops) go; a Windows device name gets a "_" prefix; the
 // result is cut to 255 bytes on a rune boundary, its extension kept. Nothing
 // left is "upload".
-func sanitiseName(raw string) string {
+func SanitiseName(raw string) string {
 	name := strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || strings.ContainsRune(illegalNameRunes, r) {
 			return '_'

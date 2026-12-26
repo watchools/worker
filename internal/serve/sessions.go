@@ -27,6 +27,8 @@ type session struct {
 	pathHash string
 	jti      string
 	expires  time.Time
+	// used is when the session last served a request or a read of one.
+	used time.Time
 	// subtitles are the video's sidecars as the session answer listed them:
 	// subs/{n} serves subtitles[n], so a rescan that adds or drops a sidecar
 	// cannot make a listed position serve another file.
@@ -83,6 +85,7 @@ func (s *sessions) open(opened session, now time.Time) string {
 		}
 	}
 
+	opened.used = now
 	s.byToken[token] = opened
 	s.mu.Unlock()
 
@@ -113,9 +116,26 @@ func (s *sessions) find(token string, now time.Time) (session, bool) {
 		return session{}, false
 	}
 
+	found.used = now
+	s.byToken[token] = found
 	s.mu.Unlock()
 
 	return found, true
+}
+
+// playing reports whether a live session of the file was used within idle.
+func (s *sessions) playing(folderID, pathHash string, now time.Time, idle time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, open := range s.byToken {
+		if open.folderID == folderID && open.pathHash == pathHash &&
+			now.Before(open.expires) && now.Sub(open.used) < idle {
+			return true
+		}
+	}
+
+	return false
 }
 
 // end drops the live session for token and closes its rendition; false for

@@ -206,6 +206,14 @@ type PollRequest struct {
 	// Uploads is whether the owner set an uploads root, so the app may offer
 	// an upload; omitted when false.
 	Uploads bool `json:"uploads,omitempty"`
+	// Recordings announces the recordings directory (protocol 5); omitted
+	// while the worker has none or was never sent a schedule.
+	Recordings *RecordingsDirectory `json:"recordings,omitempty"`
+}
+
+// RecordingsDirectory is the folder finished recordings are written into.
+type RecordingsDirectory struct {
+	Path string `json:"path"`
 }
 
 // Tunnel is the Cloudflare Tunnel the cloud provisioned for the worker. The
@@ -240,6 +248,9 @@ type PollResponse struct {
 	// WebOrigins are the web app origins (protocol 3) the LAN server answers
 	// with CORS headers; empty when the cloud names none or predates them.
 	WebOrigins []string `json:"web_origins,omitempty"`
+	// RecordingsFolderID is the cloud's folder of the announced recordings
+	// directory; empty without one.
+	RecordingsFolderID string `json:"recordings_folder_id,omitempty"`
 }
 
 // TreeRoot is one root's directories as PUT /tree carries them.
@@ -439,8 +450,8 @@ func (c *Client) UploadTree(ctx context.Context, roots []TreeRoot) error {
 	}
 
 	err := c.send(ctx, http.MethodPut, "/worker/tree", true, body, nil)
-	if statusErr, ok := errors.AsType[*unexpectedStatus](err); ok &&
-		(statusErr.status == http.StatusNotFound || statusErr.status == http.StatusMethodNotAllowed) {
+	if statusErr, ok := errors.AsType[*StatusError](err); ok &&
+		(statusErr.Status == http.StatusNotFound || statusErr.Status == http.StatusMethodNotAllowed) {
 		return fmt.Errorf("%w: %w", ErrTreeUnsupported, err)
 	}
 
@@ -465,6 +476,37 @@ func (c *Client) RelayCredentials(ctx context.Context, grant string) (RelayCrede
 	}
 
 	return answer.Credential, answer.MaxConnections, nil
+}
+
+// RecordingGrant asks for the relay grant of a recording's source. An answer
+// other than a grant is a *StatusError.
+func (c *Client) RecordingGrant(ctx context.Context, id string) (string, error) {
+	var answer struct {
+		Grant string `json:"grant"`
+	}
+
+	path := "/worker/recordings/" + url.PathEscape(id) + "/relay-grant"
+	if err := c.call(ctx, path, true, map[string]string{}, &answer); err != nil {
+		return "", err
+	}
+
+	return answer.Grant, nil
+}
+
+// RecordingReport is the body of a recording's report. Every key is sent, as
+// null when unknown.
+type RecordingReport struct {
+	Status    string  `json:"status"`
+	SizeBytes *int64  `json:"size_bytes"`
+	FolderID  *string `json:"folder_id"`
+	PathHash  *string `json:"path_hash"`
+	Error     *string `json:"error"`
+}
+
+// ReportRecording tells the cloud where a recording stands. An answer other
+// than a success is a *StatusError.
+func (c *Client) ReportRecording(ctx context.Context, id string, report RecordingReport) error {
+	return c.call(ctx, "/worker/recordings/"+url.PathEscape(id)+"/report", true, report, nil)
 }
 
 // Unpair deletes this worker from the cloud. A cloud that already forgot the
@@ -596,18 +638,18 @@ func statusError(path string, response *http.Response) error {
 		}
 	}
 
-	return &unexpectedStatus{
+	return &StatusError{
 		path:   path,
-		status: response.StatusCode,
+		Status: response.StatusCode,
 	}
 }
 
-// unexpectedStatus is an answer no typed error covers.
-type unexpectedStatus struct {
+// StatusError is an answer no other typed error covers.
+type StatusError struct {
 	path   string
-	status int
+	Status int
 }
 
-func (e *unexpectedStatus) Error() string {
-	return fmt.Sprintf("%s: unexpected status %d", e.path, e.status)
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("%s: unexpected status %d", e.path, e.Status)
 }

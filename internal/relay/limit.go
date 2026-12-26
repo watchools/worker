@@ -93,7 +93,10 @@ func loginKey(credential Credential, base *url.URL) string {
 // stops the one it replaces and takes its connection over.
 type streamHold struct {
 	session *Session
-	slot    atomic.Pointer[loginSlot]
+	// keys name the channel streamed, as Channel.Key does for a recording of
+	// it; one may hold the login, so they are never logged.
+	keys []string
+	slot atomic.Pointer[loginSlot]
 	// stop closes the upstream and returns once it is closed.
 	stop func()
 }
@@ -104,7 +107,7 @@ type streamHold struct {
 // could take the connection; with none to take over, the login is counted
 // anew, errLoginBusy when it is at its limit. errSessionEnded once the
 // session ended, whose end stopped what it held.
-func (s *Session) takeStream(stop func()) (*streamHold, error) {
+func (s *Session) takeStream(keys []string, stop func()) (*streamHold, error) {
 	s.holdMu.Lock()
 	defer s.holdMu.Unlock()
 
@@ -132,11 +135,55 @@ func (s *Session) takeStream(stop func()) (*streamHold, error) {
 		slot = taken
 	}
 
-	hold := &streamHold{session: s, stop: stop}
+	hold := &streamHold{session: s, keys: keys, stop: stop}
 	hold.slot.Store(slot)
 	s.hold.Store(hold)
 
 	return hold, nil
+}
+
+// holdRecorded makes a stream served from a recording, closed by stop, the
+// session's only one; it holds no connection of the login.
+func (s *Session) holdRecorded(stop func()) (*streamHold, error) {
+	s.holdMu.Lock()
+	defer s.holdMu.Unlock()
+
+	if s.Ended() {
+		return nil, errSessionEnded
+	}
+
+	s.stopHeld()
+
+	hold := &streamHold{session: s, stop: stop}
+	s.hold.Store(hold)
+
+	return hold, nil
+}
+
+// dropStream closes the stream the session holds and gives its connection
+// back.
+func (s *Session) dropStream() {
+	s.holdMu.Lock()
+	defer s.holdMu.Unlock()
+
+	s.stopHeld()
+}
+
+// stopHeld is dropStream with holdMu held.
+func (s *Session) stopHeld() {
+	previous := s.hold.Load()
+	if previous == nil {
+		return
+	}
+
+	slot := previous.slot.Swap(nil)
+	previous.stop()
+
+	if slot != nil {
+		slot.release()
+	}
+
+	s.hold.CompareAndSwap(previous, nil)
 }
 
 // release gives the stream's connection back, unless a newer stream took it

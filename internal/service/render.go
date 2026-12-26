@@ -52,6 +52,9 @@ const (
 
 	flagUploadRoot = "--upload-root"
 
+	envRecordingsRoot  = "WATCHOOLS_WORKER_RECORDINGS_ROOT"
+	flagRecordingsRoot = "--recordings-root"
+
 	// flagRelayAllowLAN is the one boolean run flag the installer owns: it is
 	// written --relay-allow-lan=true, and a bare --relay-allow-lan takes no
 	// value.
@@ -83,6 +86,7 @@ var ownedRunFlags = []string{
 	"--state",
 	flagRelayAllowLAN,
 	flagUploadRoot,
+	flagRecordingsRoot,
 }
 
 // windowsTools are the converters an install warns about when the service's
@@ -108,6 +112,7 @@ var ownedEnvKeys = []string{
 	envRescan,
 	envRelayAllowLAN,
 	envUploadRoot,
+	envRecordingsRoot,
 }
 
 // validate refuses settings the worker could not run with.
@@ -164,6 +169,10 @@ func runArgs(s Settings, stateDir string) []string {
 		args = append(args, flagUploadRoot, s.UploadRoot)
 	}
 
+	if s.RecordingsRoot != "" {
+		args = append(args, flagRecordingsRoot, s.RecordingsRoot)
+	}
+
 	return args
 }
 
@@ -181,7 +190,8 @@ func parseRunArgs(args []string) (Settings, error) {
 		flag, value, inline := strings.Cut(args[i], "=")
 
 		switch flag {
-		case "--cloud", "--root", "--name", "--rescan-interval", "--state", "--admin", flagUploadRoot:
+		case "--cloud", "--root", "--name", "--rescan-interval", "--state", "--admin", flagUploadRoot,
+			flagRecordingsRoot:
 		case flagRelayAllowLAN:
 			allow, err := parseBoolFlag(value, inline)
 			if err != nil {
@@ -213,6 +223,8 @@ func parseRunArgs(args []string) (Settings, error) {
 			settings.Name = value
 		case flagUploadRoot:
 			settings.UploadRoot = value
+		case flagRecordingsRoot:
+			settings.RecordingsRoot = value
 		case "--rescan-interval":
 			interval, err := time.ParseDuration(value)
 			if err != nil {
@@ -349,6 +361,10 @@ func renderEnv(s Settings, existing string) string {
 		fmt.Fprintf(&env, "%s=%s\n", envUploadRoot, envQuote(s.UploadRoot))
 	}
 
+	if s.RecordingsRoot != "" {
+		fmt.Fprintf(&env, "%s=%s\n", envRecordingsRoot, envQuote(s.RecordingsRoot))
+	}
+
 	for _, line := range foreignEnvLines(existing) {
 		env.WriteString(line + "\n")
 	}
@@ -452,6 +468,8 @@ func parseEnv(text string) (Settings, error) {
 			settings.RelayAllowLAN = allow
 		case envUploadRoot:
 			settings.UploadRoot = value
+		case envRecordingsRoot:
+			settings.RecordingsRoot = value
 		}
 	}
 
@@ -489,10 +507,10 @@ func envUnquote(raw string) string {
 	return value.String()
 }
 
-// renderDropIn lets the service read every root and write the upload root,
-// the only path besides its own directories ProtectSystem=strict leaves
-// writable; "-" lets the unit start while a path (an unmounted share) is
-// missing.
+// renderDropIn lets the service read every root and write the upload and
+// recordings roots, the only paths besides its own directories
+// ProtectSystem=strict leaves writable; "-" lets the unit start while a path
+// (an unmounted share) is missing.
 func renderDropIn(s Settings) string {
 	var dropIn strings.Builder
 
@@ -504,6 +522,10 @@ func renderDropIn(s Settings) string {
 
 	if s.UploadRoot != "" {
 		fmt.Fprintf(&dropIn, "ReadWritePaths=\"-%s\"\n", s.UploadRoot)
+	}
+
+	if s.RecordingsRoot != "" {
+		fmt.Fprintf(&dropIn, "ReadWritePaths=\"-%s\"\n", s.RecordingsRoot)
 	}
 
 	return dropIn.String()

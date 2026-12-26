@@ -1,0 +1,11 @@
+{
+  "endpoint": "POST /api/v1/worker/recordings/d4c1b7a2-93e5-4f06-8a1d-2c7b9e50f3a8/relay-grant",
+  "auth": "worker token (Authorization: Bearer)",
+  "description": "Asked at the start of a slot, and again when the provider refuses the login. The grant is the native relay grant of relay-grant.json: kind relay, this worker, the recording's source. The worker spends it at /relay-credentials.",
+  "request": {},
+  "status": 201,
+  "response": {
+    "grant": "eyJ2IjoxLCJraWQiOiIwZjNmOTViYjlkM2M1Y2VlIiwid2lkIjoiOWQyZjZjMWUtNGI3YS00YzU1LTllMGQtMmE4YjNmNzFjNmQ0Iiwic3JjIjoiM2I4ZTFmNDAtN2MyZC00YTllLWI1ZjEtNmQwYzJlOGE0ZjE3IiwiaG9zdCI6Imh0dHA6Ly9wYW5lbC5leGFtcGxlLnRlc3Q6ODA4MCIsImtpbmQiOiJyZWxheSIsImlhdCI6MTc5NTkwMDAwMCwiZXhwIjoxNzk1OTAwMDYwLCJqdGkiOiI0YTdjOWUyMS01YjNkLTRmOGEtOWM2ZS0xZDJiM2Y0YTVlNjAifQ.ZM4q3wH9RR6Zr8LezaKCsKbjCKqiyXgnqwhiCpB2vktpv35rQv93H3he9joyhBKwbPZgJICaZh2JiNvQefR2Cw",
+    "expires_at": "2026-11-28T10:27:40Z"
+  }
+}

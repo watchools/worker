@@ -111,6 +111,14 @@ func Scan(ctx context.Context, folderID, root string, prober Prober, previous []
 	return items, nil
 }
 
+// PathHash is the identity of the file at rawRel, a slash separated path
+// below its folder's root.
+func PathHash(rawRel string) string {
+	sum := sha256.Sum256([]byte(rawRel))
+
+	return hex.EncodeToString(sum[:])
+}
+
 // skipEntry drops a directory with its subtree, or a single file.
 func skipEntry(entry fs.DirEntry) error {
 	if entry != nil && entry.IsDir() {
@@ -142,10 +150,9 @@ func buildItem(
 	}
 
 	raw := filepath.ToSlash(rel)
-	sum := sha256.Sum256([]byte(raw))
 
 	item := Item{
-		PathHash: hex.EncodeToString(sum[:]),
+		PathHash: PathHash(raw),
 		RelPath:  displayPath(raw),
 		RawRel:   raw,
 		Size:     info.Size(),

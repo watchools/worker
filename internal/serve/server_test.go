@@ -1932,3 +1932,30 @@ func TestDeleteOfAnUnknownOrExpiredPlaybackSessionIs404(t *testing.T) {
 	h.advance(sessionCeiling)
 	assertStatus(t, h.do(http.MethodDelete, base, nil), http.StatusNotFound)
 }
+
+func TestAFileIsPlayingWhileASessionOfItWasUsedLately(t *testing.T) {
+	h := newHarness(t)
+
+	playing := func() bool { return h.server.Playing(folderID, pathHash(movieRel), time.Minute) }
+	if playing() {
+		t.Fatal("playing before any session")
+	}
+
+	opened := h.openSession(movieRel)
+	if !playing() {
+		t.Error("an opened session is not playing")
+	}
+
+	h.advance(2 * time.Minute)
+
+	if playing() {
+		t.Error("playing though nothing was asked for two minutes")
+	}
+
+	resp := h.do(http.MethodGet, opened.SessionURL, nil)
+	assertStatus(t, resp, http.StatusOK)
+
+	if !playing() {
+		t.Error("a streamed session is not playing")
+	}
+}

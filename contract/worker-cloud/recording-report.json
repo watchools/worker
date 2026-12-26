@@ -1,0 +1,14 @@
+{
+  "endpoint": "POST /api/v1/worker/recordings/d4c1b7a2-93e5-4f06-8a1d-2c7b9e50f3a8/report",
+  "auth": "worker token (Authorization: Bearer)",
+  "description": "The finished file, sent after the recordings folder's /index upload that carries it. path_hash is the /index identity: hex sha256 of the file's path below the folder, here \"The Invented Hour 2026-12-26 20-00 (d4c1b7a2).mkv\".",
+  "request": {
+    "status": "done",
+    "size_bytes": 2147483648,
+    "folder_id": "1f6a2c94-0b7e-4d35-9c81-a4e7d2b60f59",
+    "path_hash": "5fead0a98841ca35e9d3fc6049ae9cfcd65a13689ef18b6f374d29f0f0ae4354",
+    "error": null
+  },
+  "status": 204,
+  "response": null
+}
