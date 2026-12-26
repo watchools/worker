@@ -134,8 +134,9 @@ padding already inside them. The payload replaces the schedule the worker keeps,
 
 Safe to send twice. The worker deletes only a file it recorded itself, found by `id` in its own record, inside the
 recordings directory, and only while it is still the regular file it wrote. A recording that is being recorded or
-watched is deleted once that ends. Each id is reported `deleted`, also when the file was gone already or the worker
-never held one. Ack `done`; `failed` for a payload that cannot be read or an id that is no UUID.
+watched is deleted once that ends; watched means served within the last 30 minutes, from its segments or from its
+file, so `deleted` may come long after the ack. Each id is reported `deleted`, also when the file was gone already or
+the worker never held one. Ack `done`; `failed` for a payload that cannot be read or an id that is no UUID.
 
 ### The recordings folder (`recording-poll.json`)
 
