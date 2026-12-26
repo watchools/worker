@@ -1,0 +1,69 @@
+{
+  "endpoint": "POST /api/v1/worker/poll",
+  "auth": "worker token (Authorization: Bearer)",
+  "description": "A protocol 5 worker with a recordings directory that already received a set_recordings. request.recordings announces the directory; response.recordings_folder_id names the worker_folders row the cloud keeps for it.",
+  "request": {
+    "protocol": 5,
+    "version": "0.5.0",
+    "endpoints": [
+      {
+        "transport": "lan",
+        "url": "http://192.168.1.20:8737"
+      }
+    ],
+    "capability": null,
+    "listen_port": 8737,
+    "recordings": {
+      "path": "/srv/recordings"
+    }
+  },
+  "status": 200,
+  "response": {
+    "commands": [
+      {
+        "id": "9b0e4d2a-7c51-4b8f-a2d6-3e1f8c905a74",
+        "type": "set_recordings",
+        "payload": {
+          "recordings": [
+            {
+              "id": "d4c1b7a2-93e5-4f06-8a1d-2c7b9e50f3a8",
+              "source_id": "3b8e1f40-7c2d-4a9e-b5f1-6d0c2e8a4f17",
+              "source_kind": "xtream",
+              "channel_ref": "4021",
+              "title": "The Invented Hour",
+              "starts_at": "2026-12-26T20:00:00Z",
+              "ends_at": "2026-12-26T21:05:00Z"
+            },
+            {
+              "id": "e7a9c3f1-2b48-4d6e-9f05-6a1c8d2e4b90",
+              "source_id": "a2d94c6e-5f1b-4380-9e27-b4c0d8f136a5",
+              "source_kind": "m3u",
+              "channel_ref": "http://list.example.test/live/102.ts",
+              "title": "An Invented Match",
+              "starts_at": "2026-12-27T18:55:00Z",
+              "ends_at": "2026-12-27T21:10:00Z"
+            }
+          ]
+        }
+      },
+      {
+        "id": "c35f8a16-40d9-4e7b-8b2c-f91a6d07e3b5",
+        "type": "delete_recordings",
+        "payload": {
+          "ids": [
+            "5e2b9d70-8c14-4a3f-b6e9-0d7f1c48a2e6"
+          ]
+        }
+      }
+    ],
+    "cloud_keys": [
+      {
+        "kid": "e1b1a5f9e8f9e14f",
+        "pub": "DcPTJIRklYtV6-s4rMKRYdgG1kwGE1H6UvflVZg4n3E"
+      }
+    ],
+    "server_time": 1795900010,
+    "poll_after": 10,
+    "recordings_folder_id": "1f6a2c94-0b7e-4d35-9c81-a4e7d2b60f59"
+  }
+}

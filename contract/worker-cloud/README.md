@@ -1,4 +1,4 @@
-# Worker contract v1 (protocol 4)
+# Worker contract v1 (protocol 5)
 
 Canonical spec shared by the worker, the backend and the app. The backend keeps copies of the JSON files in
 `backend/tests/Fixtures/worker/`. Each `*.json` file here is one example exchange:
@@ -105,8 +105,86 @@ Notes:
 | `set_folders` | `{folders:[{id, path}]}`; the worker scans every folder it keeps and uploads each |
 | `scan` | `{folder_id?}` |
 | `revoke` | `{jti?}` (absent `jti` revokes all sessions) |
+| `set_recordings` (protocol 5) | `{recordings:[{id, source_id, source_kind, channel_ref, title, starts_at, ends_at}]}`, the whole upcoming schedule; see Recordings |
+| `delete_recordings` (protocol 5) | `{ids:[uuid]}`; see Recordings |
 
 An unknown type is acked `unsupported`.
+
+## Recordings (protocol 5)
+
+The worker records a live channel into its recordings directory (`--recordings-root`,
+`WATCHOOLS_WORKER_RECORDINGS_ROOT`; unset, it records nothing). Video never goes to the cloud. A worker that was
+never sent a `set_recordings` sends nothing new, so a cloud that predates protocol 5 is unaffected.
+
+### `set_recordings` (`recording-poll.json`)
+
+`id` and `source_id` are UUIDs, `source_kind` is `xtream` or `m3u`, `channel_ref` is the Xtream stream id (digits)
+or the M3U entry's stream address (an http or https URL), `starts_at` and `ends_at` are RFC 3339 times with the
+padding already inside them. The payload replaces the schedule the worker keeps, and it survives a restart.
+
+- A recording that is no longer in the set and whose `ends_at` has not passed is cancelled: it is stopped and what
+  was recorded is kept and reported `done`. One whose `ends_at` has passed is finishing, never cancelled.
+- A recording already `done` or `failed` is not started again. New times of a running recording count at once.
+- A recording is cut at 6 hours. A cut stream is reopened until the slot ends; the gap stays in the playlist.
+- Ack `done`; `failed` with a `detail` for a payload that cannot be read, for an entry that is not as above (the
+  others are still kept), or when the worker has no recordings directory (the schedule is kept, and each slot then
+  reports `failed`).
+
+### `delete_recordings`
+
+Safe to send twice. The worker deletes only a file it recorded itself, found by `id` in its own record, inside the
+recordings directory, and only while it is still the regular file it wrote. A recording that is being recorded or
+watched is deleted once that ends. Each id is reported `deleted`, also when the file was gone already or the worker
+never held one. Ack `done`; `failed` for a payload that cannot be read or an id that is no UUID.
+
+### The recordings folder (`recording-poll.json`)
+
+- `/poll` request `recordings` (object, optional): `{path}`, the resolved recordings directory. Sent from the first
+  `set_recordings` on, while the worker has a recordings directory; absent otherwise. The cloud keeps one
+  `worker_folders` row for it per worker.
+- `/poll` answer `recordings_folder_id` (uuid, optional): that row's id. Send it on every answer to a request that
+  carries `recordings`. The worker indexes the directory as that folder, whether or not a `set_folders` lists it,
+  and a `set_folders` cannot remove it. Unfinished recordings are in a dot directory, which is never indexed; a
+  file appears in the folder only when it is whole.
+
+### `POST /worker/recordings/{id}/relay-grant` (`recording-relay-grant.json`)
+
+Worker token. 200 or 201 `{grant, expires_at}`, a `kind: "relay"` grant for this worker and the recording's source.
+
+| Answer | Meaning | What the worker does |
+| --- | --- | --- |
+| 404 | the recording is not this worker's | gives up, reports `failed` |
+| 409 | the slot is over | stops, keeps what it has |
+| 422 | the source has no login | gives up, reports `failed` |
+| 429, 5xx, no answer | try later | asks again until the slot ends |
+
+`/relay-credentials` then answers as for an app's grant. A recording counts against `max_connections`: it takes a
+connection from a viewer of the same channel, never from a viewer of another one, for which it waits.
+
+### `POST /worker/recordings/{id}/report` (`recording-report.json`, `recording-report-failed.json`)
+
+Worker token. Body `{status, size_bytes, folder_id, path_hash, error}`, every key present, `null` when unknown.
+
+| `status` | When | `size_bytes`, `folder_id`, `path_hash` | `error` |
+| --- | --- | --- | --- |
+| `recording` | the stream is being written | `null` | `null` |
+| `done` | the file is in the folder and indexed | set | `null` |
+| `failed` | nothing was recorded, or the recording was cut short | set only when a partial file exists | a short reason |
+| `deleted` | `delete_recordings` was carried out | `null` | `null` |
+
+Any 2xx is success. 404 (not this worker's) and 422 end the report. 429, any other status and no answer make the
+worker send it again, after 5 s doubling to 5 minutes, also after a restart. Only the newest report of a recording
+is sent.
+
+### Watching a running recording (`lan-recording-live.json`)
+
+`POST /v1/r/{token}/live` for a channel that is being recorded answers 200 `{hls_url, recording}` and opens no
+upstream; the app finds a recording by asking for its channel. `recording` is `{id, started_at, live_edge_at,
+duration}` and is absent for an ordinary live channel. `hls_url` serves an HLS `EVENT` playlist of the whole
+recording: `#EXT-X-PROGRAM-DATE-TIME` on the first segment and after each gap, `#EXT-X-DISCONTINUITY` at each gap,
+`#EXT-X-ENDLIST` once the recording ended. Video and audio are as the provider sends them, never encoded. A viewer
+who is watching when the slot ends keeps the segments for as long as they keep asking (30 minutes without a request
+frees them). `GET /v1/r/{token}/pass/live/{id}.ts` of a recorded channel streams the recording from its live edge.
 
 ## App to cloud
 

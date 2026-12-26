@@ -1,0 +1,14 @@
+{
+  "endpoint": "POST /api/v1/worker/recordings/d4c1b7a2-93e5-4f06-8a1d-2c7b9e50f3a8/report",
+  "auth": "worker token (Authorization: Bearer)",
+  "description": "Nothing could be recorded: size_bytes, folder_id and path_hash are null. A recording cut short with a partial file carries all three beside status failed.",
+  "request": {
+    "status": "failed",
+    "size_bytes": null,
+    "folder_id": null,
+    "path_hash": null,
+    "error": "the login has no free connection"
+  },
+  "status": 204,
+  "response": null
+}

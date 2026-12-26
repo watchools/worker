@@ -1,0 +1,19 @@
+{
+  "endpoint": "POST http://192.168.1.20:8737/v1/r/6GDyHNB7Sm20jGqeT1aSxL6wvcOVieFBygIpU7nV8ko/live",
+  "auth": "relay session token in the path",
+  "description": "The app asks for a live channel that is being recorded and gets the recording: no upstream of its own. started_at is the time the first segment stands for, live_edge_at the time the newest one ends at, duration the seconds of media between the playlist's start and its live edge.",
+  "request": {
+    "stream_id": "4021"
+  },
+  "status": 200,
+  "response": {
+    "hls_url": "http://192.168.1.20:8737/v1/r/6GDyHNB7Sm20jGqeT1aSxL6wvcOVieFBygIpU7nV8ko/live/0/master.m3u8",
+    "recording": {
+      "id": "d4c1b7a2-93e5-4f06-8a1d-2c7b9e50f3a8",
+      "started_at": "2026-12-26T20:00:01Z",
+      "live_edge_at": "2026-12-26T21:00:01Z",
+      "duration": 3596.4
+    }
+  },
+  "playlist": "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-PROGRAM-DATE-TIME:2026-12-26T20:00:01.000Z\n#EXTINF:4.000000,\nseg/0.ts\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:2026-12-26T20:00:11.000Z\n#EXTINF:4.000000,\nseg/1.ts\n"
+}
