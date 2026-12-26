@@ -45,10 +45,9 @@ type Run struct {
 	Started time.Time `json:"started"`
 }
 
-// Recording is one scheduled recording and what became of it. The login of a
-// relay grant is never part of it. ChannelRef is kept as the cloud named the
-// channel, so that a restart goes on recording: an M3U entry's address may
-// carry a login in itself.
+// Recording is one scheduled recording and what became of it. It holds no
+// login and no address: ChannelRef is the number the cloud names the channel
+// by.
 type Recording struct {
 	ID         string    `json:"id"`
 	SourceID   string    `json:"source_id"`

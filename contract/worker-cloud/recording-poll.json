@@ -38,7 +38,7 @@
               "id": "e7a9c3f1-2b48-4d6e-9f05-6a1c8d2e4b90",
               "source_id": "a2d94c6e-5f1b-4380-9e27-b4c0d8f136a5",
               "source_kind": "m3u",
-              "channel_ref": "http://list.example.test/live/102.ts",
+              "channel_ref": "1299392414484624",
               "title": "An Invented Match",
               "starts_at": "2026-12-27T18:55:00Z",
               "ends_at": "2026-12-27T21:10:00Z"

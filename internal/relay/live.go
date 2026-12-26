@@ -248,7 +248,7 @@ func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 	deadline := time.Now().Add(l.firstWait)
 
 	// 1. Build the upstream URLs; a body the relay refuses stops nothing.
-	targets, label, code := liveTarget(w, r, session)
+	targets, keys, label, code := liveTarget(w, r, session)
 	if code != "" {
 		writeError(w, http.StatusBadRequest, code)
 
@@ -257,7 +257,7 @@ func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 
 	// A channel that is being recorded is served from its recording, so the
 	// provider sees one connection.
-	if recording, ok := recordingOf(l.recordings, targets[0].String()); ok {
+	if recording, ok := recordingOf(l.recordings, keys); ok {
 		l.startRecorded(w, r, session, recording)
 
 		return
@@ -271,12 +271,12 @@ func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 
 	// 2. Take the session's channel slot and its login's connection; the old
 	// upstream is gone on return.
-	ch, refused := l.replace(session, targets[0].String())
+	ch, refused := l.replace(session, keys)
 
 	// A recording published while the connection was taken may have found no
 	// stream of this session to stop, or may hold the connection itself, so
 	// it is looked for again.
-	if recording, ok := recordingOf(l.recordings, targets[0].String()); ok {
+	if recording, ok := recordingOf(l.recordings, keys); ok {
 		if ch != nil {
 			ch.finish()
 		}
@@ -393,45 +393,49 @@ type liveRequest struct {
 }
 
 // liveTarget is the upstream URLs of the body's channel, in the order they are
-// tried, and the name a log line may give it, or the error code to answer 400
-// with. An Xtream channel is its .ts stream, then its .m3u8 playlist; an M3U
-// entry is its own URL alone.
-func liveTarget(w http.ResponseWriter, r *http.Request, session *Session) ([]*url.URL, string, string) {
+// tried, the keys a recording of it may have and the name a log line may give
+// it, or the error code to answer 400 with. An Xtream channel is its .ts
+// stream, then its .m3u8 playlist; an M3U entry is its own URL alone.
+func liveTarget(w http.ResponseWriter, r *http.Request, session *Session) ([]*url.URL, []string, string, string) {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLiveBody))
 
 	var body liveRequest
 
 	if decoder.Decode(&body) != nil || decoder.Decode(&struct{}{}) != io.EOF {
-		return nil, "", "invalid_request"
+		return nil, nil, "", "invalid_request"
 	}
 
 	switch session.credential.Kind {
 	case SourceXtream:
 		if body.StreamID == nil || body.EntryURL != nil {
-			return nil, "", "invalid_request"
+			return nil, nil, "", "invalid_request"
 		}
 
 		if !validStreamID(*body.StreamID) {
-			return nil, "", "invalid_stream"
+			return nil, nil, "", "invalid_stream"
 		}
 
-		return xtreamLiveTargets(session, *body.StreamID), "stream " + *body.StreamID, ""
+		targets := xtreamLiveTargets(session, *body.StreamID)
+
+		return targets, []string{targets[0].String()}, "stream " + *body.StreamID, ""
 	case SourceM3U:
 		if body.EntryURL == nil || body.StreamID != nil {
-			return nil, "", "invalid_request"
+			return nil, nil, "", "invalid_request"
 		}
 
 		entry, ok := fetchURL(*body.EntryURL)
 		if !ok {
-			return nil, "", "invalid_entry"
+			return nil, nil, "", "invalid_entry"
 		}
 
 		entry.Fragment = ""
 
-		return []*url.URL{entry}, "an M3U entry", ""
+		// The id is computed from the address as the app holds it, which the
+		// parsed URL may spell differently.
+		return []*url.URL{entry}, entryKeys(session.source, *body.EntryURL), "an M3U entry", ""
 	}
 
-	return nil, "", "invalid_request"
+	return nil, nil, "", "invalid_request"
 }
 
 // xtreamLiveTargets is an Xtream channel's .ts stream, then its .m3u8
@@ -488,7 +492,7 @@ func xtreamStreamURL(session *Session, kind string, file string) *url.URL {
 // another session to take in between. It answers 404 not_found, and nothing
 // changed, once the session ended, and 503 provider_busy when the login has no
 // free connection.
-func (l *Live) replace(session *Session, key string) (*channel, *liveFailure) {
+func (l *Live) replace(session *Session, keys []string) (*channel, *liveFailure) {
 	l.mu.Lock()
 
 	// The relay turns Ended true before it calls End, and End takes l.mu to
@@ -525,10 +529,10 @@ func (l *Live) replace(session *Session, key string) (*channel, *liveFailure) {
 	// pass-through, after taking its connection.
 	// The channel also leaves the session when a recording takes it over, so
 	// the player is told to ask again.
-	hold, err := session.takeStream(key, func() {
+	hold, err := session.takeStream(keys, func() {
 		ch.stop(errReplaced)
 
-		if _, recorded := recordingOf(l.recordings, key); recorded {
+		if _, recorded := recordingOf(l.recordings, keys); recorded {
 			l.drop(session, ch)
 		}
 	})

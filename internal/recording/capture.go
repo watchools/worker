@@ -393,9 +393,20 @@ func (r *Recorder) redeem(ctx context.Context, upstream *relay.Relay, id string,
 		return &permanent{reason: "the cloud granted another source"}
 	}
 
-	channel, err := session.Channel(ref)
+	channel, err := upstream.Channel(ctx, session, ref)
+	// A list without the channel ends a recording that wrote nothing; one that
+	// lost it on the way is asked again, as a cut stream is.
+	if errors.Is(err, relay.ErrNoEntry) {
+		const missing = "the channel is not in the source's playlist"
+		if len(r.segments(id)) == 0 {
+			return &permanent{reason: missing}
+		}
+
+		return errors.New(missing)
+	}
+
 	if err != nil {
-		return &permanent{reason: err.Error()}
+		return err
 	}
 
 	held.session, held.channel = session, channel
@@ -519,10 +530,18 @@ func dialError(err error, held *link) error {
 		return err
 	}
 
-	switch {
-	case refused.Status == http.StatusUnauthorized || refused.Status == http.StatusForbidden:
-		held.drop()
+	login := refused.Status == http.StatusUnauthorized || refused.Status == http.StatusForbidden
+	// An M3U entry's address may hold a token that ran out, so after any
+	// refusal the list is read again.
+	listed := held.session.Credential().Kind == relay.SourceM3U &&
+		(refused.Status != 0 || refused.Code == "unsupported_format")
 
+	if login || listed {
+		held.drop()
+	}
+
+	switch {
+	case login:
 		return fmt.Errorf("the provider refused the login (status %d)", refused.Status)
 	case refused.Status != 0:
 		return fmt.Errorf("the provider answered %d", refused.Status)

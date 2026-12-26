@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log"
 	"net/http"
@@ -72,6 +73,9 @@ type provider struct {
 	next    uint32
 	// first is how many packets a stream opens with.
 	first int
+	// list is the M3U playlist, asked for as listAgent.
+	list      string
+	listAgent string
 	// cut ends the streams open now.
 	cut chan struct{}
 }
@@ -95,11 +99,44 @@ func packet(n uint32) []byte {
 	return raw
 }
 
+// appHash is the app's hash52, for an address the test does not know ahead.
+func appHash(text string) uint64 {
+	sum := fnv.New64a()
+	_, _ = sum.Write([]byte(text))
+
+	return sum.Sum64() & (1<<52 - 1)
+}
+
+func (p *provider) playlist(list string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.list = list
+}
+
+func (p *provider) agent() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return p.listAgent
+}
+
 func (p *provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
+
+	if r.URL.Path == "/get.m3u" {
+		list := p.list
+		p.listAgent = r.UserAgent()
+		p.mu.Unlock()
+
+		_, _ = io.WriteString(w, list)
+
+		return
+	}
+
 	status, cut := p.status, p.cut
 
-	if status == 0 && !strings.HasSuffix(r.URL.Path, ".ts") {
+	if status == 0 && !strings.HasSuffix(r.URL.Path, ".ts") && !strings.HasSuffix(r.URL.Path, ".php") {
 		status = http.StatusNotFound
 	}
 
@@ -287,6 +324,8 @@ type harness struct {
 	// misses is how many lookups answer no recording, as one asked for just
 	// before it was published.
 	misses int
+	// m3u makes the source an M3U one.
+	m3u bool
 
 	recorder *Recorder
 	stop     func()
@@ -341,6 +380,20 @@ func newHarness(t *testing.T) *harness {
 			},
 		}),
 		Credentials: func(context.Context, string) (relay.CloudCredential, error) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+
+			if h.m3u {
+				return relay.CloudCredential{
+					Credential: relay.Credential{
+						Kind:        relay.SourceM3U,
+						PlaylistURL: h.provider.url + "/get.m3u",
+					},
+					UserAgent:      userAgent,
+					MaxConnections: 1,
+				}, nil
+			}
+
 			return relay.CloudCredential{
 				Credential: relay.Credential{
 					Kind:     relay.SourceXtream,
@@ -480,7 +533,14 @@ type liveAnswer struct {
 func (v *viewer) live() liveAnswer {
 	v.h.t.Helper()
 
-	response, err := http.Post(v.session+"/live", "application/json", strings.NewReader(`{"stream_id":"4021"}`))
+	return v.post(`{"stream_id":"4021"}`)
+}
+
+// post is POST live with body.
+func (v *viewer) post(body string) liveAnswer {
+	v.h.t.Helper()
+
+	response, err := http.Post(v.session+"/live", "application/json", strings.NewReader(body))
 	if err != nil {
 		v.h.t.Fatal(err)
 	}

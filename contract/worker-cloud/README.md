@@ -118,21 +118,39 @@ never sent a `set_recordings` sends nothing new, so a cloud that predates protoc
 
 ### `set_recordings` (`recording-poll.json`)
 
-`id` and `source_id` are UUIDs, `source_kind` is `xtream` or `m3u`, `channel_ref` is the Xtream stream id (digits)
-or the M3U entry's stream address (an http or https URL), `starts_at` and `ends_at` are RFC 3339 times with the
+`id` and `source_id` are UUIDs, `source_kind` is `xtream` or `m3u`, `channel_ref` is a decimal integer for both (the
+Xtream stream id, or the M3U channel id below, under 2^52), `starts_at` and `ends_at` are RFC 3339 times with the
 padding already inside them. The payload replaces the schedule the worker keeps, and it survives a restart.
 
 - A recording that is no longer in the set and whose `ends_at` has not passed is cancelled: it is stopped and what
   was recorded is kept and reported `done`; with nothing recorded yet, nothing more is reported. One whose `ends_at`
   has passed is finishing, never cancelled.
 - Two recordings of one channel at once are not made: the second waits for the first to end.
-- An M3U `channel_ref` is kept in the worker's state file, so that a restart goes on recording; an address that
-  carries a login in itself is therefore on the worker's disk.
+- An M3U entry's address is found in the source's playlist at the start of a slot, and again after the provider
+  refuses the stream; it is kept in memory only. A channel the list does not hold fails a recording that has nothing
+  yet; one that goes missing later is looked for until the slot ends.
 - A recording already `done` or `failed` is not started again. New times of a running recording count at once.
 - A recording is cut at 6 hours. A cut stream is reopened until the slot ends; the gap stays in the playlist.
 - Ack `done`; `failed` with a `detail` for a payload that cannot be read, for an entry that is not as above (the
   others are still kept), or when the worker has no recordings directory (the schedule is kept, and each slot then
   reports `failed`).
+
+### The M3U channel id
+
+The app computes it from the entry and the worker does the same to find the entry again.
+
+- An entry's address is the first line after an `#EXTINF:` line that is neither empty nor a comment, trimmed and cut
+  at the first `|`. The marker is case-insensitive, a leading BOM is dropped, and an `#EXTINF:` followed by another
+  before an address is skipped.
+- `bare` is the address without everything from the first `?` or `#`. Its path segments are what follows
+  `scheme://host`, split on `/`, empty ones dropped; `stem` is the last one up to its last dot, `extension` the rest,
+  lower case.
+- An entry is not a channel when it has more than one segment and the first is `movie` or `series` in any case, or
+  its extension is mp4, mkv, avi, mov, m4v, wmv, flv or webm.
+- The id is `stem` as a number when it is 1 to 15 digits, else `hash52(bare)`: the low 52 bits of the 64-bit FNV-1a
+  of its UTF-8 bytes. `hash52("a")` is 1086646154030220.
+- Channels of different addresses that would share an id are each named by `hash52` of their whole address, query and
+  fragment included, so an id counts as found only once the whole list is read.
 
 ### `delete_recordings`
 
@@ -184,7 +202,9 @@ is sent.
 ### Watching a running recording (`lan-recording-live.json`)
 
 `POST /v1/r/{token}/live` for a channel that is being recorded answers 200 `{hls_url, recording}` and opens no
-upstream; the app finds a recording by asking for its channel. `recording` is `{id, started_at, live_edge_at,
+upstream; the app finds a recording by asking for its channel, `{stream_id}` or `{entry_url}` as ever. An M3U entry
+is matched by its channel id within the source, so a rotated query token still finds it (not for an entry named by
+its whole address, whose id changes with the token). `recording` is `{id, started_at, live_edge_at,
 duration}` and is absent for an ordinary live channel. `hls_url` serves an HLS `EVENT` playlist of the whole
 recording: `#EXT-X-PROGRAM-DATE-TIME` on the first segment and after each gap, `#EXT-X-DISCONTINUITY` at each gap,
 `#EXT-X-ENDLIST` once the recording ended. A recording is kept as the provider sends it. One that is H.264 with AAC

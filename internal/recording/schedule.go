@@ -55,8 +55,8 @@ func (e Entry) check() error {
 		return fmt.Errorf("recording %s: source_id is no uuid", e.ID)
 	case e.SourceKind != "xtream" && e.SourceKind != "m3u":
 		return fmt.Errorf("recording %s: unknown source_kind", e.ID)
-	case e.ChannelRef == "":
-		return fmt.Errorf("recording %s: no channel_ref", e.ID)
+	case !relay.ValidChannelRef(e.SourceKind, e.ChannelRef):
+		return fmt.Errorf("recording %s: channel_ref is no channel id", e.ID)
 	case e.StartsAt.IsZero() || !e.EndsAt.After(e.StartsAt):
 		return fmt.Errorf("recording %s: the slot does not end after it starts", e.ID)
 	}

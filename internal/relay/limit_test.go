@@ -344,12 +344,12 @@ func TestAClaimTakesTheConnectionBackFromAViewerWhoseHandlerIsStuck(t *testing.T
 	session := func() *Session {
 		return &Session{limits: limits, loginKey: "panel.test\x00viewer", maxConnections: 1}
 	}
-	channel := Channel{targets: []*url.URL{{Scheme: "http", Host: "panel.test", Path: "/live/1.ts"}}}
+	channel := Channel{key: "http://panel.test/live/1.ts"}
 
 	// The viewer's handler never comes back to release what it holds, as one
 	// writing to a player that stopped reading.
 	viewer := session()
-	if _, err := viewer.takeStream(channel.Key(), func() {}); err != nil {
+	if _, err := viewer.takeStream([]string{channel.Key()}, func() {}); err != nil {
 		t.Fatalf("takeStream: %v", err)
 	}
 

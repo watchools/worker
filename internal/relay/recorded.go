@@ -68,13 +68,20 @@ type Recordings interface {
 	Recording(key string) (Recording, bool)
 }
 
-// recordingOf is the recording of the channel key, none without recordings.
-func recordingOf(recordings Recordings, key string) (Recording, bool) {
+// recordingOf is the recording of the channel one of keys names, none without
+// recordings.
+func recordingOf(recordings Recordings, keys []string) (Recording, bool) {
 	if recordings == nil {
 		return nil, false
 	}
 
-	return recordings.Recording(key)
+	for _, key := range keys {
+		if recording, ok := recordings.Recording(key); ok {
+			return recording, true
+		}
+	}
+
+	return nil, false
 }
 
 // recordedBody is what POST live adds for a channel served from a recording:

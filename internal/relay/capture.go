@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/url"
 	"slices"
+	"strconv"
 	"time"
 )
 
@@ -44,12 +45,13 @@ func (e *DialError) Error() string {
 // at, which hold the login and are never logged.
 type Channel struct {
 	targets []*url.URL
+	key     string
 }
 
-// Key names the channel of a login across sessions: the same channel asked
-// for by two sessions has one key. It holds the login.
+// Key names the channel across sessions: the same channel asked for by two
+// sessions has one key. It may hold the login.
 func (c Channel) Key() string {
-	return c.targets[0].String()
+	return c.key
 }
 
 // Redeem spends a relay grant the worker asked for itself, as an app's grant
@@ -74,28 +76,68 @@ func (s *Session) Source() string {
 	return s.source
 }
 
-// Channel is the session's channel ref names: a stream id of an Xtream
-// source, the entry's address of an M3U one.
-func (s *Session) Channel(ref string) (Channel, error) {
-	switch s.credential.Kind {
+// Channel is the channel ref names of the session's source: a stream id of an
+// Xtream source, an entry's id of an M3U one, whose list is read to find its
+// address. ErrNoEntry is a list without it; no error carries an address.
+func (r *Relay) Channel(ctx context.Context, session *Session, ref string) (Channel, error) {
+	if !ValidChannelRef(string(session.credential.Kind), ref) {
+		return Channel{}, errors.New("the channel reference is no channel id")
+	}
+
+	switch session.credential.Kind {
 	case SourceXtream:
-		if !validStreamID(ref) {
-			return Channel{}, errors.New("the channel reference is no stream id")
+		targets := xtreamLiveTargets(session, ref)
+
+		return Channel{targets: targets, key: targets[0].String()}, nil
+	case SourceM3U:
+		id, err := strconv.ParseUint(ref, 10, 64)
+		if err != nil {
+			return Channel{}, errors.New("the channel reference is no channel id")
 		}
 
-		return Channel{targets: xtreamLiveTargets(s, ref)}, nil
-	case SourceM3U:
-		entry, ok := fetchURL(ref)
+		address, err := r.lookUp(ctx, session, id)
+		if err != nil {
+			return Channel{}, err
+		}
+
+		if address == "" {
+			return Channel{}, ErrNoEntry
+		}
+
+		entry, ok := fetchURL(address)
 		if !ok {
-			return Channel{}, errors.New("the channel reference is not a stream address")
+			return Channel{}, errors.New("the channel's entry is not a stream address")
 		}
 
 		entry.Fragment = ""
 
-		return Channel{targets: []*url.URL{entry}}, nil
+		return Channel{targets: []*url.URL{entry}, key: entryKey(session.source, id)}, nil
 	}
 
 	return Channel{}, errors.New("the source is of no known kind")
+}
+
+// entryKey is the key of the entry id of an M3U source, the same however the
+// token in its address rotates.
+func entryKey(source string, id uint64) string {
+	return source + "\x00" + strconv.FormatUint(id, 10)
+}
+
+// entryKeys are the keys a recording of the live entry at address may have:
+// its own id's, and its whole address's, which names it in a list where the
+// id is shared.
+func entryKeys(source string, address string) []string {
+	address = entryAddress(address)
+
+	id, live := entryID(address)
+	if !live {
+		return nil
+	}
+
+	return []string{
+		entryKey(source, id),
+		entryKey(source, hash52(address)),
+	}
 }
 
 // Claim counts one connection of the session's login for channel until
@@ -105,7 +147,7 @@ func (s *Session) Channel(ref string) (Channel, error) {
 func (r *Relay) Claim(session *Session, channel Channel) (release func(), err error) {
 	r.yield(channel.Key())
 
-	hold, err := session.takeStream(channel.Key(), func() {})
+	hold, err := session.takeStream([]string{channel.Key()}, func() {})
 	if errors.Is(err, errLoginBusy) {
 		return nil, ErrBusy
 	}
@@ -128,7 +170,7 @@ func (r *Relay) yield(key string) {
 		// handler: one writing to a player that stopped reading does not
 		// return.
 		session.holdMu.Lock()
-		if hold := session.hold.Load(); hold != nil && hold.key == key {
+		if hold := session.hold.Load(); hold != nil && slices.Contains(hold.keys, key) {
 			session.stopHeld()
 		}
 		session.holdMu.Unlock()
