@@ -141,6 +141,50 @@ func (s *Session) takeStream(key string, stop func()) (*streamHold, error) {
 	return hold, nil
 }
 
+// holdRecorded makes a stream served from a recording, closed by stop, the
+// session's only one; it holds no connection of the login.
+func (s *Session) holdRecorded(stop func()) (*streamHold, error) {
+	s.holdMu.Lock()
+	defer s.holdMu.Unlock()
+
+	if s.Ended() {
+		return nil, errSessionEnded
+	}
+
+	s.stopHeld()
+
+	hold := &streamHold{session: s, stop: stop}
+	s.hold.Store(hold)
+
+	return hold, nil
+}
+
+// dropStream closes the stream the session holds and gives its connection
+// back.
+func (s *Session) dropStream() {
+	s.holdMu.Lock()
+	defer s.holdMu.Unlock()
+
+	s.stopHeld()
+}
+
+// stopHeld is dropStream with holdMu held.
+func (s *Session) stopHeld() {
+	previous := s.hold.Load()
+	if previous == nil {
+		return
+	}
+
+	slot := previous.slot.Swap(nil)
+	previous.stop()
+
+	if slot != nil {
+		slot.release()
+	}
+
+	s.hold.CompareAndSwap(previous, nil)
+}
+
 // release gives the stream's connection back, unless a newer stream took it
 // over, once the upstream is closed. It is safe to call more than once and
 // takes no lock a takeover holds, since a takeover waits on the stop that

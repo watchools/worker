@@ -218,6 +218,9 @@ type Config struct {
 	Base func(r *http.Request) string
 	// Live serves the live routes; nil answers them 501 not_implemented.
 	Live LiveHandler
+	// Recordings are the channels a live pass-through serves from disk; nil
+	// records none. Live takes its own.
+	Recordings Recordings
 	// Credentials fetches the login of a session opened with a grant alone;
 	// nil refuses such a body 400 invalid_request, as protocol 3 did.
 	Credentials CredentialSource
@@ -240,6 +243,7 @@ type Relay struct {
 	log         *log.Logger
 	base        func(r *http.Request) string
 	live        LiveHandler
+	recordings  Recordings
 	credentials CredentialSource
 	limits      *loginLimits
 	maxBytes    int64
@@ -266,6 +270,7 @@ func New(config Config) *Relay {
 		log:           config.Logger,
 		base:          config.Base,
 		live:          config.Live,
+		recordings:    config.Recordings,
 		credentials:   config.Credentials,
 		limits:        newLoginLimits(),
 		maxBytes:      MaxBytes,

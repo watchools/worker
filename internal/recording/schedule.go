@@ -107,6 +107,8 @@ type Recorder struct {
 	retryMax   time.Duration
 	stallAfter time.Duration
 	grace      time.Duration
+	// watchIdle is how long segments wait for a viewer who stopped asking.
+	watchIdle time.Duration
 
 	// wake makes the schedule look at once.
 	wake chan struct{}
@@ -116,6 +118,11 @@ type Recorder struct {
 	store *state.Recordings
 	// active are the recordings a goroutine is carrying out.
 	active map[string]bool
+	// claims maps a channel key, which holds a login and so lives in memory
+	// only, to the recording of that channel.
+	claims map[string]string
+	// watching maps a recording to its viewers.
+	watching map[string]*viewers
 }
 
 // New builds a Recorder for config.
@@ -138,6 +145,9 @@ func New(config Config) *Recorder {
 		wake:       make(chan struct{}, 1),
 		store:      config.Store,
 		active:     map[string]bool{},
+		watchIdle:  watchIdle,
+		claims:     map[string]string{},
+		watching:   map[string]*viewers{},
 	}
 
 	if r.start == nil {

@@ -738,11 +738,12 @@ func (r *Runner) activate() {
 	})
 
 	live := relay.NewLive(relay.LiveConfig{
-		Policy:    relay.Policy{AllowLAN: r.config.RelayAllowLAN},
-		CacheRoot: cacheRoot(r.config.StateDir),
-		Encoders:  r.capability.Encoders,
-		Slots:     transcodes,
-		Logger:    r.log,
+		Policy:     relay.Policy{AllowLAN: r.config.RelayAllowLAN},
+		CacheRoot:  cacheRoot(r.config.StateDir),
+		Encoders:   r.capability.Encoders,
+		Slots:      transcodes,
+		Logger:     r.log,
+		Recordings: r.recorder,
 	})
 
 	r.server = serve.New(serve.Config{
@@ -756,6 +757,7 @@ func (r *Runner) activate() {
 		Transcodes:    transcodes,
 		RelayAllowLAN: r.config.RelayAllowLAN,
 		Live:          live,
+		Recordings:    r.recorder,
 		RelayCredentials: func(ctx context.Context, raw string) (relay.CloudCredential, error) {
 			answer, maxConnections, err := r.client.RelayCredentials(ctx, raw)
 			if err != nil {

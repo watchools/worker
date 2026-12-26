@@ -57,6 +57,15 @@ func (r *Relay) pass(w http.ResponseWriter, req *http.Request, session *Session)
 		return
 	}
 
+	// A live channel that is being recorded comes from the recording.
+	if kind == passLive && r.recordings != nil {
+		if recording, ok := r.recordings.Recording(target.String()); ok {
+			r.passRecorded(w, req, session, recording)
+
+			return
+		}
+	}
+
 	// 2. Take the session's stream. A takeover or the session's end cancels
 	// the fetch and closes its connections at once, even while a write to a
 	// player that stopped reading still blocks this handler.

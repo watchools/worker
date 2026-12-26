@@ -123,6 +123,9 @@ type LiveConfig struct {
 	Start LiveStarter
 	// Probe reads a channel's head; nil runs the ffprobe on PATH.
 	Probe LiveProber
+	// Recordings are the channels served from disk instead of an upstream;
+	// nil records none.
+	Recordings Recordings
 	// Now is the idle clock; nil is time.Now.
 	Now func() time.Time
 	// Logger takes one line per channel started, failed or ended, naming the
@@ -143,6 +146,8 @@ type Live struct {
 	probe    LiveProber
 	now      func() time.Time
 	log      *log.Logger
+	// recordings are the channels served from disk, nil for none.
+	recordings Recordings
 	// clearErr is why the cache directory could not be emptied; every Start
 	// fails with it.
 	clearErr error
@@ -196,6 +201,7 @@ func NewLive(config LiveConfig) *Live {
 		openTimeout: Timeout,
 		firstWait:   firstSegmentWait,
 		sessions:    map[string]*liveSession{},
+		recordings:  config.Recordings,
 	}
 
 	if l.start == nil {
@@ -237,6 +243,16 @@ func (l *Live) Start(w http.ResponseWriter, r *http.Request, session *Session) {
 		writeError(w, http.StatusBadRequest, code)
 
 		return
+	}
+
+	// A channel that is being recorded is served from its recording, so the
+	// provider sees one connection.
+	if l.recordings != nil {
+		if recording, ok := l.recordings.Recording(targets[0].String()); ok {
+			l.startRecorded(w, r, session, recording)
+
+			return
+		}
 	}
 
 	if l.clearErr != nil {
@@ -321,8 +337,13 @@ func (l *Live) Serve(w http.ResponseWriter, r *http.Request, session *Session) {
 	case file == masterName:
 		w.Header().Set("Content-Type", playlistType)
 		_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=%d\n%s\n", ch.rate(), variantName)
+	case file == variantName && ch.recording != nil:
+		w.Header().Set("Content-Type", playlistType)
+		_, _ = io.WriteString(w, recordedPlaylist(ch.recording.Timeline()))
 	case file == variantName:
 		l.variant(w, r, session, ch)
+	case ch.recording != nil:
+		recordedSegment(w, r, ch.recording, file)
 	default:
 		l.segment(w, r, ch, file)
 	}
@@ -480,7 +501,12 @@ func (l *Live) replace(session *Session, key string) (*channel, *liveFailure) {
 
 	// The hold stops what the session held before, the old channel or a
 	// pass-through, after taking its connection.
-	hold, err := session.takeStream(key, func() { ch.stop(errReplaced) })
+	// The channel also leaves the session when a recording takes it over, so
+	// the player is told to ask again.
+	hold, err := session.takeStream(key, func() {
+		ch.stop(errReplaced)
+		l.drop(session, ch)
+	})
 
 	if old != nil {
 		old.stop(errReplaced)
@@ -1111,7 +1137,9 @@ func (l *Live) sweep() bool {
 
 	for _, state := range l.sessions {
 		switch {
-		case state.current == nil:
+		// A recorded channel has no upstream to idle: it ends with its
+		// session or the next channel.
+		case state.current == nil, state.current.recording != nil:
 		case state.busy > 0:
 			active = append(active, state.current)
 		case now.Sub(state.last) >= LiveIdleAfter:
@@ -1161,6 +1189,10 @@ type channel struct {
 	// hold is the session's stream hold, its login's connection; replace
 	// sets it before the open, and finish releases it.
 	hold *streamHold
+	// recording is set for a channel served from disk, which is finished from
+	// the start and lets go of its recording with unwatch.
+	recording Recording
+	unwatch   func()
 
 	stateMu   sync.Mutex
 	bandwidth int
@@ -1305,6 +1337,11 @@ func (c *channel) finished() bool {
 func (c *channel) stop(cause error) {
 	c.cancel(cause)
 	<-c.done
+
+	if c.unwatch != nil {
+		c.unwatch()
+	}
+
 	_ = os.RemoveAll(c.dir)
 }
 

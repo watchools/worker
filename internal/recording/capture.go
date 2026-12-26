@@ -138,6 +138,7 @@ func (r *Recorder) carryOut(ctx context.Context, upstream *relay.Relay, id strin
 		}
 
 		r.stopped(id, failure)
+		r.unpublish(id)
 	}
 
 	r.finish(ctx, id)
@@ -326,8 +327,16 @@ func (r *Recorder) attempt(ctx context.Context, upstream *relay.Relay, id string
 	}
 
 	if held.release == nil {
+		// Published before the claim, so a viewer of this channel who asks
+		// again from here on gets the recording and no upstream of its own.
+		r.publish(held.channel.Key(), id)
+
 		release, err := upstream.Claim(held.session, held.channel)
 		if errors.Is(err, relay.ErrBusy) {
+			if len(r.segments(id)) == 0 {
+				r.unpublish(id)
+			}
+
 			return 0, errors.New("the login has no free connection")
 		}
 

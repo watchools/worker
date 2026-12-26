@@ -235,6 +235,8 @@ type harness struct {
 	logs     *syncBuffer
 	key      ed25519.PrivateKey
 	relay    *relay.Relay
+	// lan is the origin of the relay's routes, as a viewer reaches them.
+	lan string
 
 	mu sync.Mutex
 	// kind and username answer /relay-credentials; grantStatus, when set,
@@ -272,9 +274,16 @@ func newHarness(t *testing.T) *harness {
 
 	keys := []state.CloudKey{{Kid: "k1", Pub: base64.RawURLEncoding.EncodeToString(public)}}
 	h.relay = relay.New(relay.Config{
-		Verifier: grant.NewVerifier(workerID, func() []state.CloudKey { return keys }, time.Now),
-		Policy:   relay.Policy{AllowLAN: true},
-		Logger:   log.New(h.logs, "", 0),
+		Verifier:   grant.NewVerifier(workerID, func() []state.CloudKey { return keys }, time.Now),
+		Policy:     relay.Policy{AllowLAN: true},
+		Logger:     log.New(h.logs, "", 0),
+		Recordings: h,
+		Live: relay.NewLive(relay.LiveConfig{
+			Policy:     relay.Policy{AllowLAN: true},
+			CacheRoot:  t.TempDir(),
+			Logger:     log.New(h.logs, "", 0),
+			Recordings: h,
+		}),
 		Credentials: func(context.Context, string) (relay.CloudCredential, error) {
 			return relay.CloudCredential{
 				Credential: relay.Credential{
@@ -288,6 +297,13 @@ func newHarness(t *testing.T) *harness {
 		},
 	})
 	t.Cleanup(h.relay.CloseAll)
+
+	mux := http.NewServeMux()
+	h.relay.Mount(mux)
+
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	h.lan = server.URL
 
 	h.open()
 	t.Cleanup(func() { h.halt() })
@@ -319,7 +335,119 @@ func (h *harness) open() {
 		return h.free, nil
 	}
 
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	h.recorder = recorder
+}
+
+// Recording serves the relay from whichever recorder runs now.
+func (h *harness) Recording(key string) (relay.Recording, bool) {
+	h.mu.Lock()
+	recorder := h.recorder
+	h.mu.Unlock()
+
+	if recorder == nil {
+		return nil, false
+	}
+
+	return recorder.Recording(key)
+}
+
+// viewer is an app's relay session on the source.
+type viewer struct {
+	h       *harness
+	session string
+}
+
+// viewer opens a relay session as an app does.
+func (h *harness) viewer() *viewer {
+	h.t.Helper()
+
+	raw, err := h.grant(context.Background(), idOne)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+
+	response, err := http.Post(h.lan+"/v1/relay/sessions", "application/json",
+		strings.NewReader(`{"grant":"`+raw+`"}`))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer response.Body.Close()
+
+	var body struct {
+		RelayURL string `json:"relay_url"`
+	}
+
+	if err := json.NewDecoder(response.Body).Decode(&body); err != nil || body.RelayURL == "" {
+		h.t.Fatalf("relay session: %d %v", response.StatusCode, err)
+	}
+
+	return &viewer{h: h, session: body.RelayURL}
+}
+
+// liveAnswer is the answer of POST live.
+type liveAnswer struct {
+	status    int
+	HLSURL    string `json:"hls_url"`
+	Recording struct {
+		ID         string  `json:"id"`
+		StartedAt  string  `json:"started_at"`
+		LiveEdgeAt string  `json:"live_edge_at"`
+		Duration   float64 `json:"duration"`
+	} `json:"recording"`
+}
+
+func (v *viewer) live() liveAnswer {
+	v.h.t.Helper()
+
+	response, err := http.Post(v.session+"/live", "application/json", strings.NewReader(`{"stream_id":"4021"}`))
+	if err != nil {
+		v.h.t.Fatal(err)
+	}
+	defer response.Body.Close()
+
+	answer := liveAnswer{status: response.StatusCode}
+	if err := json.NewDecoder(response.Body).Decode(&answer); err != nil {
+		v.h.t.Fatal(err)
+	}
+
+	return answer
+}
+
+// get reads url whole.
+func (h *harness) get(url string) (int, string) {
+	h.t.Helper()
+
+	response, err := http.Get(url)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer response.Body.Close()
+
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+
+	return response.StatusCode, string(body)
+}
+
+// firstPacket is the number of the provider packet body starts with.
+func firstPacket(t *testing.T, body string) int {
+	t.Helper()
+
+	if len(body) < 188 {
+		t.Fatalf("body of %d bytes holds no packet", len(body))
+	}
+
+	n, err := strconv.Atoi(body[4:14])
+	if err != nil {
+		t.Fatalf("packet number: %v", err)
+	}
+
+	return n
 }
 
 // run starts the recorder; halt stops it, as the worker's end does.

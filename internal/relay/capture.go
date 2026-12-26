@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net/url"
+	"slices"
 	"time"
 )
 
@@ -98,7 +100,11 @@ func (s *Session) Channel(ref string) (Channel, error) {
 
 // Claim counts one connection of the session's login for channel until
 // release is called, ErrBusy when the login has none free.
+// Viewers who stream this very channel give their upstream up first: they are
+// served from the recording when they ask again.
 func (r *Relay) Claim(session *Session, channel Channel) (release func(), err error) {
+	r.yield(channel.Key())
+
 	hold, err := session.takeStream(channel.Key(), func() {})
 	if errors.Is(err, errLoginBusy) {
 		return nil, ErrBusy
@@ -109,6 +115,23 @@ func (r *Relay) Claim(session *Session, channel Channel) (release func(), err er
 	}
 
 	return hold.release, nil
+}
+
+// yield closes every session's stream of the channel key.
+func (r *Relay) yield(key string) {
+	r.mu.Lock()
+	sessions := slices.Collect(maps.Values(r.byToken))
+	r.mu.Unlock()
+
+	for _, session := range sessions {
+		session.holdMu.Lock()
+		hold := session.hold.Load()
+		session.holdMu.Unlock()
+
+		if hold != nil && hold.key == key {
+			hold.stop()
+		}
+	}
 }
 
 // Dial opens channel under the rules of a live channel and returns its
