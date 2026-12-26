@@ -23,6 +23,7 @@ const (
 	reportRecording = "recording"
 	reportDone      = "done"
 	reportFailed    = "failed"
+	reportDeleted   = "deleted"
 )
 
 const (
@@ -82,6 +83,10 @@ func (r *Recorder) finishEmpty(id string) {
 
 	if item.Cancelled && item.Failure == "" {
 		r.store.Remove(id)
+
+		if err := os.RemoveAll(r.workDir(id)); err != nil {
+			r.log.Printf("Recording %s: removing its directory: %v", id, err)
+		}
 	} else {
 		item.Phase, item.Report = state.PhaseFailed, reportFailed
 		if item.Failure == "" {
@@ -234,24 +239,57 @@ func (r *Recorder) keep(id, name string, size int64) {
 	r.end(id, "")
 }
 
-// tidy removes the segments of recordings that no longer need them: those
-// whose file is whole, or that wrote none, once no viewer is served them.
+// tidy removes what over recordings no longer need: the segments of one
+// whose file is whole or that wrote none, once no viewer is served them, and
+// the record of one the cloud holds nothing more about.
 func (r *Recorder) tidy() {
+	for _, id := range r.untidied() {
+		written := len(r.segments(id))
+
+		r.mu.Lock()
+		r.tidyOne(id, written)
+		r.mu.Unlock()
+	}
+}
+
+// untidied are the over recordings that may still hold something.
+func (r *Recorder) untidied() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	var ids []string
+
 	for _, item := range r.store.Items {
-		if !item.Phase.Over() || item.File == "" || r.tidied[item.ID] || r.active[item.ID] || r.watched(item.ID) {
-			continue
+		if item.Phase.Over() && (!r.tidied[item.ID] || (!item.Scheduled && item.File == "")) {
+			ids = append(ids, item.ID)
 		}
+	}
 
-		if err := os.RemoveAll(r.workDir(item.ID)); err != nil {
-			r.log.Printf("Recording %s: removing its segments: %v", item.ID, err)
+	return ids
+}
 
-			continue
+// tidyOne tidies id, which has written segments on disk. mu is held.
+func (r *Recorder) tidyOne(id string, written int) {
+	item := r.store.Find(id)
+
+	// Segments of a file that was never assembled are all there is of it.
+	if item == nil || !item.Phase.Over() || r.active[id] || r.watched(id) || (item.File == "" && written > 0) {
+		return
+	}
+
+	if r.dir != "" {
+		if err := os.RemoveAll(r.workDir(id)); err != nil {
+			r.log.Printf("Recording %s: removing its segments: %v", id, err)
+
+			return
 		}
+	}
 
-		r.tidied[item.ID] = true
+	r.tidied[id] = true
+
+	if item.File == "" && !item.Scheduled && !item.Delete && item.Report == "" {
+		r.store.Remove(id)
+		r.save()
 	}
 }
 

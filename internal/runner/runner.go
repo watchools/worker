@@ -564,9 +564,24 @@ func (r *Runner) openRecordings() error {
 		Now:    r.trust.now,
 		Logger: r.log,
 		Grant:  r.client.RecordingGrant,
+		Report: r.client.ReportRecording,
+		Index:  r.indexRecordings,
 	})
 
 	return nil
+}
+
+// indexRecordings scans the recordings folder and uploads it.
+func (r *Runner) indexRecordings(ctx context.Context) error {
+	r.scanMu.Lock()
+	defer r.scanMu.Unlock()
+
+	folder, ok := r.recorder.Folder()
+	if !ok {
+		return errors.New("the cloud has not named the recordings folder yet")
+	}
+
+	return r.scanFolder(ctx, folder, scanCommanded)
 }
 
 // folderList is what the worker indexes: the folders the cloud assigned and

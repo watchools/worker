@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ import (
 
 const (
 	workerID = "9d2f6c1e-4b7a-4c55-9e0d-2a8b3f71c6d4"
+	folderID = "1f6a2c94-0b7e-4d35-9c81-a4e7d2b60f59"
 	username = "viewer-name"
 	password = "viewer-secret"
 	// packetsPerSegment is how many TS packets the fake ffmpeg puts in one.
@@ -268,6 +270,11 @@ type harness struct {
 	grants      int
 	free        uint64
 
+	reportStatus int
+	refused      int
+	reports      []cloud.RecordingReport
+	indexed      int
+
 	recorder *Recorder
 	stop     func()
 }
@@ -345,6 +352,8 @@ func (h *harness) open() {
 		Logger: log.New(h.logs, "", 0),
 		Grant:  h.grant,
 		Start:  fakeSegmenter,
+		Report: h.report,
+		Index:  h.index,
 		Assemble: func(_ context.Context, list, out string) error {
 			return fakeAssembler(list, out)
 		},
@@ -354,6 +363,12 @@ func (h *harness) open() {
 	recorder.retryFirst = 10 * time.Millisecond
 	recorder.retryMax = 50 * time.Millisecond
 	recorder.grace = 2 * time.Second
+	recorder.reportFirst = 10 * time.Millisecond
+	recorder.reportMax = 50 * time.Millisecond
+
+	if _, _, err := recorder.SetFolder(folderID); err != nil {
+		h.t.Fatalf("SetFolder: %v", err)
+	}
 	recorder.free = func(string) (uint64, error) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
@@ -524,6 +539,40 @@ func (h *harness) grant(context.Context, string) (string, error) {
 	segment := base64.RawURLEncoding.EncodeToString(payload)
 
 	return segment + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(h.key, []byte(segment))), nil
+}
+
+// report is the cloud's report route; reportStatus, when set, answers it.
+func (h *harness) report(_ context.Context, id string, report cloud.RecordingReport) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.reportStatus != 0 {
+		h.refused++
+
+		return &cloud.StatusError{Status: h.reportStatus}
+	}
+
+	h.reports = append(h.reports, report)
+
+	return nil
+}
+
+// index is the upload of the recordings folder.
+func (h *harness) index(context.Context) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.indexed++
+
+	return nil
+}
+
+// reported is the statuses the cloud took, in order.
+func (h *harness) reported() []cloud.RecordingReport {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return slices.Clone(h.reports)
 }
 
 // schedule sets one slot that starts now and lasts length.

@@ -58,6 +58,8 @@ func (r *Recorder) Run(ctx context.Context, upstream *relay.Relay) {
 	var slots sync.WaitGroup
 	defer slots.Wait()
 
+	slots.Go(func() { r.reportAll(ctx) })
+
 	ticker := time.NewTicker(r.tick)
 	defer ticker.Stop()
 

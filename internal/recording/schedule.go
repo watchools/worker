@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/watchools/worker/internal/cloud"
 	"github.com/watchools/worker/internal/relay"
 	"github.com/watchools/worker/internal/state"
 	"github.com/watchools/worker/internal/upload"
@@ -83,6 +84,10 @@ type Config struct {
 	// Assemble joins the segments named in list into out; nil runs the ffmpeg
 	// on PATH.
 	Assemble func(ctx context.Context, list, out string) error
+	// Report tells the cloud where a recording stands.
+	Report func(ctx context.Context, id string, report cloud.RecordingReport) error
+	// Index scans the recordings folder and uploads it.
+	Index func(ctx context.Context) error
 }
 
 // Recorder carries out the recordings schedule. It is safe for concurrent use.
@@ -94,6 +99,12 @@ type Recorder struct {
 	grant    func(ctx context.Context, id string) (string, error)
 	start    relay.LiveStarter
 	assemble func(ctx context.Context, list, out string) error
+	report   func(ctx context.Context, id string, report cloud.RecordingReport) error
+	index    func(ctx context.Context) error
+	// reportFirst and reportMax bound the wait before a failed report is sent
+	// again.
+	reportFirst time.Duration
+	reportMax   time.Duration
 	// findFFmpeg is nil when the caller runs its own.
 	findFFmpeg func() error
 	free       func(path string) (uint64, error)
@@ -134,6 +145,11 @@ type Recorder struct {
 // New builds a Recorder for config.
 func New(config Config) *Recorder {
 	r := &Recorder{
+		report:      config.Report,
+		index:       config.Index,
+		reportFirst: 5 * time.Second,
+		reportMax:   5 * time.Minute,
+
 		dir:        config.Dir,
 		now:        config.Now,
 		log:        config.Logger,
